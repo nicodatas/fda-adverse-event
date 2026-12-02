@@ -6,6 +6,13 @@ variables:
     default: "FDA Adverse Event Medallion Pipeline"
 
 resources:
+  volumes:
+    fda_data:
+      catalog_name: workspace
+      schema_name: default
+      name: fda_data
+      volume_type: MANAGED
+
   jobs:
     fda_pipeline_job:
       name: ${var.job_name}
@@ -20,7 +27,7 @@ resources:
             - task_key: bronze_ingest
           notebook_task:
             notebook_path: notebooks/02_silver_transform.py
-          description: "Validate raw records, then transform into 3 silver Delta tables with version-aware MERGE"
+          description: "Rebuild 3 normalized silver Delta tables from the complete Bronze history"
           max_retries: 2
           min_retry_interval_millis: 30000
 

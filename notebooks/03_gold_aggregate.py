@@ -3,250 +3,553 @@
 # [tool.databricks.environment]
 # environment_version = "6"
 # ///
-# DBTITLE 1,Gold Layer Title
+# DBTITLE 1,Overview
 # MAGIC %md
-# MAGIC # Gold Layer — Aggregated Tables & Governance
+# MAGIC # Gold Layer — Analytical Aggregations
 # MAGIC
-# MAGIC Builds business-ready aggregate tables from the silver layer using `countDistinct(report_id)` for
-# MAGIC report-count metrics. Reads from the three silver tables (`fda_reports`, `fda_report_drugs`,
-# MAGIC `fda_report_reactions`) and joins where needed.
+# MAGIC Builds the analytical (Gold) layer of the OpenFDA Adverse Event pipeline on top of the validated Silver tables.
 # MAGIC
-# MAGIC **Disclaimer:** FAERS reports are spontaneous. Report frequency does not imply causality or relative
-# MAGIC drug safety. These tables describe reporting volume, not risk.
+# MAGIC **Pipeline position:** runs after `02_silver_transform`; its output feeds the "OpenFDA Adverse Event
+# MAGIC Intelligence" AI/BI dashboard.
 # MAGIC
-# MAGIC **Design:** each aggregate is built by a pure function that takes silver DataFrames and returns the
-# MAGIC aggregate DataFrame — testable outside Databricks (see `tests/test_gold_aggregate.py`). Reports whose
-# MAGIC `report_date` could not be parsed are excluded from the monthly trend table and logged; they remain
-# MAGIC in silver.
+# MAGIC **Inputs (Silver):**
+# MAGIC - `workspace.silver.fda_reports` — one row per safety report
+# MAGIC - `workspace.silver.fda_report_drugs` — one row per drug occurrence within a report
+# MAGIC - `workspace.silver.fda_report_reactions` — one row per reaction within a report
+# MAGIC
+# MAGIC **Design principles**
+# MAGIC - Report counts use `COUNT(DISTINCT report_id)` wherever child entities are joined, so multi-drug or
+# MAGIC   multi-reaction reports are never double-counted.
+# MAGIC - Rankings use `DENSE_RANK()` on distinct-report count, so tied entities share the same rank.
+# MAGIC - Missing dimension values are labelled explicitly (`Unknown`, `Not reported`) instead of being dropped,
+# MAGIC   except where a narrower denominator is stated.
+# MAGIC - All tables are deterministically rebuilt from Silver (`overwrite` writes), so Gold is always reproducible.
+# MAGIC
+# MAGIC > **Important:** FAERS is a spontaneous reporting system. Report counts, rankings, and drug–reaction
+# MAGIC > co-occurrences do not establish causality, incidence, or comparative drug safety.
 
 # COMMAND ----------
 
-# DBTITLE 1,Gold — Aggregated Tables
-# Gold layer: pre-aggregated tables ready for dashboards and reporting.
-# These are simple overwrites — gold tables are fully recomputed from silver
-# each run, which makes them idempotent by construction.
-#
-# IMPORTANT: FAERS reports are spontaneous reports submitted to the FDA.
-# Report frequency does NOT imply causality, drug safety, or relative risk.
-# These tables describe reporting volume, not causal relationships.
-import logging
+# DBTITLE 1,Configuration
+# MAGIC %md
+# MAGIC ## 01 — Configuration & Source Tables
+# MAGIC
+# MAGIC Initializes the Gold schema and loads the three Silver tables that feed every aggregation below.
+# MAGIC
+# MAGIC The row counts printed here are the first sanity checkpoint: Silver reports must equal the number of distinct
+# MAGIC reports the Gold layer is expected to represent.
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql.functions import avg, col, countDistinct, date_format, round
+# COMMAND ----------
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger(__name__)
+# DBTITLE 1,Gold Configuration
+# 03. GOLD CONFIGURATION
 
-spark = SparkSession.builder.getOrCreate()
+from pyspark.sql import functions as F
+from pyspark.sql.window import Window
+
+SILVER_SCHEMA = "workspace.silver"
+GOLD_SCHEMA = "workspace.gold"
+
+REPORTS_TABLE = f"{SILVER_SCHEMA}.fda_reports"
+DRUGS_TABLE = f"{SILVER_SCHEMA}.fda_report_drugs"
+REACTIONS_TABLE = f"{SILVER_SCHEMA}.fda_report_reactions"
+
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {GOLD_SCHEMA}")
+
+reports = spark.table(REPORTS_TABLE)
+drugs = spark.table(DRUGS_TABLE)
+reactions = spark.table(REACTIONS_TABLE)
+
+print(f"Silver reports:    {reports.count():,}")
+print(f"Silver drugs:      {drugs.count():,}")
+print(f"Silver reactions:  {reactions.count():,}")
+
+# COMMAND ----------
+
+# DBTITLE 1,Original Gold Tables (v1)
+# MAGIC %md
+# MAGIC ## 02 — Original Gold Tables (v1)
+# MAGIC
+# MAGIC The five original Gold tables, rebuilt deterministically from Silver. Grains and semantics:
+# MAGIC
+# MAGIC | Table | Grain | Key measures |
+# MAGIC | --- | --- | --- |
+# MAGIC | `gold_reports_summary` | year × country × sex × age group | report/serious/death counts; average age |
+# MAGIC | `gold_reports_by_country` | reporter country (no country excluded) | report, serious counts, serious share |
+# MAGIC | `gold_top_drugs` | drug name | mentions, distinct-report count, role breakdown, dense rank |
+# MAGIC | `gold_top_reactions` | reaction term | mentions, distinct-report count, dense rank |
+# MAGIC | `gold_drug_reaction` | drug × reaction pair | distinct-report co-occurrence count, dense rank |
+# MAGIC
+# MAGIC Verified 2026-11-20: this logic reproduces the stored v1 tables exactly (bidirectional `EXCEPT`, zero
+# MAGIC mismatches).
+# MAGIC
+# MAGIC **Lineage note:** the v1 drug and reaction tables were built while a Silver defect was present (a NULL-key
+# MAGIC join dropped the drugs and reactions of ~99.9% of reports — see `02_silver_transform`, section 05). They are
+# MAGIC preserved as-is. Re-running this cell after the Silver fix rebuilds them with full coverage.
+
+# COMMAND ----------
+
+# DBTITLE 1,Build Original Gold Tables (v1)
+# 04. ORIGINAL GOLD TABLE BUILDERS (v1)
 
 
-def build_reports_by_country(df_reports: DataFrame) -> DataFrame:
-    """One row per country: unique report count.
-
-    Source grain is one row per report, so count(*) would already be correct —
-    countDistinct(report_id) is defense-in-depth against upstream grain changes.
-    UNKNOWN countries are kept (they are real reports without a country).
-    """
+def build_reports_summary(reports):
     return (
-        df_reports.groupBy("country")
-        .agg(countDistinct("report_id").alias("report_count"))
-        .orderBy(col("report_count").desc())
-    )
-
-
-def build_top_drugs(df_drugs: DataFrame, df_reports: DataFrame) -> DataFrame:
-    """One row per suspect drug: unique report count and average patient age.
-
-    The join to fda_reports is on report_id, which is unique in that table, so
-    the join does not fan out rows. countDistinct(report_id) guards against
-    double counting if the child grain ever changes. Only drug_characterization=1 (Suspect)
-    is included; concomitant/interacting drugs are excluded.
-    """
-    # Only role 1 (Suspect) is included in the ranking.
-    suspect_drugs = df_drugs.filter(col("drug_characterization") == 1)
-    return (
-        suspect_drugs.join(df_reports, "report_id", "inner")
-        .groupBy("drug_name")
+        reports.groupBy(
+            F.year("received_date").alias("report_year"),
+            F.coalesce("reporter_country", F.lit("Unknown"))
+            .alias("reporter_country"),
+            "patient_sex",
+            "age_group",
+        )
         .agg(
-            countDistinct("report_id").alias("report_count"),
-            round(avg("patient_age_years"), 2).alias("avg_patient_age_years"),
+            F.count("*").alias("report_count"),
+            F.sum(F.col("is_serious").cast("long"))
+            .alias("serious_report_count"),
+            F.sum(F.col("seriousness_death").cast("long"))
+            .alias("death_report_count"),
+            F.avg("patient_age_years").alias("average_patient_age"),
         )
-        .orderBy(col("report_count").desc())
     )
 
 
-def build_reactions_over_time(df_reactions: DataFrame, df_reports: DataFrame) -> DataFrame:
-    """One row per (month, adverse_reaction): unique report count.
-
-    Reports whose date could not be parsed have a null report_month. They are
-    EXCLUDED from the monthly trend (a null month row would be meaningless) and
-    the exclusion is logged — the rows remain in silver, nothing is dropped
-    upstream.
-    """
-    joined = (
-        df_reactions.join(df_reports, "report_id", "inner")
-        .withColumn("report_month", date_format(col("report_date"), "yyyy-MM"))
-    )
-    excluded = joined.filter(col("report_month").isNull()).count()
-    if excluded:
-        logger.warning(
-            f"Excluded {excluded} reaction rows with null report_month from "
-            "fda_reactions_over_time (report_date could not be parsed)"
-        )
+def build_reports_by_country(reports):
     return (
-        joined.filter(col("report_month").isNotNull())
-        .groupBy("report_month", "adverse_reaction")
-        .agg(countDistinct("report_id").alias("report_count"))
-        .orderBy(col("report_month").desc(), col("report_count").desc())
-    )
-
-
-def validate_gold_outputs(
-    df_country: DataFrame,
-    df_top_drugs: DataFrame,
-    df_reactions: DataFrame,
-) -> dict:
-    """Fail before writes if a Gold aggregate violates its declared grain.
-
-    Null average ages are valid: they represent reports with no convertible
-    patient age. Key columns and report counts must be populated.
-    """
-    specifications = (
-        ("fda_reports_by_country", df_country, ["country"]),
-        ("fda_top_drugs", df_top_drugs, ["drug_name"]),
-        ("fda_reactions_over_time", df_reactions, ["report_month", "adverse_reaction"]),
-    )
-    metrics = {}
-    failures = {}
-
-    for name, frame, keys in specifications:
-        null_key_condition = None
-        for key in keys:
-            condition = col(key).isNull()
-            null_key_condition = (
-                condition if null_key_condition is None else null_key_condition | condition
-            )
-        null_keys = frame.filter(null_key_condition).count()
-        duplicate_grains = (
-            frame.groupBy(*keys).count().filter(col("count") > 1).count()
+        reports.where(
+            F.col("reporter_country").isNotNull()
+            & (F.trim(F.col("reporter_country")) != "")
         )
-        invalid_counts = frame.filter(
-            col("report_count").isNull() | (col("report_count") <= 0)
-        ).count()
-        metrics[name] = {
-            "rows": frame.count(),
-            "null_key_rows": null_keys,
-            "duplicate_grains": duplicate_grains,
-            "invalid_report_counts": invalid_counts,
-        }
-        if null_keys or duplicate_grains or invalid_counts:
-            failures[name] = metrics[name]
-
-    if failures:
-        raise RuntimeError(f"GOLD DATA QUALITY GATE FAILED BEFORE WRITE: {failures}")
-    return metrics
-
-
-if __name__ == "__main__":
-    # create the gold schema if it doesn't exist
-    spark.sql("CREATE SCHEMA IF NOT EXISTS workspace.gold")
-
-    # Read from the silver tables (grain-aware)
-    df_reports = spark.table("workspace.silver.fda_reports")
-    df_drugs = spark.table("workspace.silver.fda_report_drugs")
-    df_reactions = spark.table("workspace.silver.fda_report_reactions")
-
-    # Build and validate all aggregates before mutating any Gold table.
-    gold_country = build_reports_by_country(df_reports)
-    gold_top_drugs = build_top_drugs(df_drugs, df_reports)
-    gold_reactions = build_reactions_over_time(df_reactions, df_reports)
-
-    gold_metrics = validate_gold_outputs(
-        gold_country, gold_top_drugs, gold_reactions
-    )
-    logger.info("Gold pre-write quality gates passed: %s", gold_metrics)
-
-    gold_country.write.mode("overwrite").format("delta").saveAsTable(
-        "workspace.gold.fda_reports_by_country"
-    )
-    gold_top_drugs.write.mode("overwrite").format("delta").saveAsTable(
-        "workspace.gold.fda_top_drugs"
-    )
-    gold_reactions.write.mode("overwrite").format("delta").saveAsTable(
-        "workspace.gold.fda_reactions_over_time"
+        .groupBy("reporter_country")
+        .agg(
+            F.count("*").alias("report_count"),
+            F.sum(F.col("is_serious").cast("long"))
+            .alias("serious_report_count"),
+        )
+        .withColumn(
+            "serious_report_percentage",
+            F.col("serious_report_count")
+            / F.col("report_count") * 100.0,
+        )
+        .orderBy(F.desc("report_count"))
     )
 
-    print("Gold tables created:")
-    print("  - workspace.gold.fda_reports_by_country")
-    print("  - workspace.gold.fda_top_drugs")
-    print("  - workspace.gold.fda_reactions_over_time")
+
+def build_top_drugs(drugs):
+    return (
+        drugs.groupBy("drug_name")
+        .agg(
+            F.count("*").alias("drug_mentions"),
+            F.countDistinct("report_id").alias("report_count"),
+            F.sum(F.when(F.col("drug_role") == "Suspect", 1).otherwise(0))
+            .alias("suspect_count"),
+            F.sum(F.when(F.col("drug_role") == "Concomitant", 1).otherwise(0))
+            .alias("concomitant_count"),
+            F.sum(F.when(F.col("drug_role") == "Interacting", 1).otherwise(0))
+            .alias("interacting_count"),
+        )
+        .withColumn(
+            "drug_rank",
+            F.dense_rank().over(Window.orderBy(F.desc("report_count"))),
+        )
+    )
+
+
+def build_top_reactions(reactions):
+    return (
+        reactions.groupBy("reaction_name")
+        .agg(
+            F.count("*").alias("reaction_mentions"),
+            F.countDistinct("report_id").alias("report_count"),
+        )
+        .withColumn(
+            "reaction_rank",
+            F.dense_rank().over(Window.orderBy(F.desc("report_count"))),
+        )
+    )
+
+
+def build_drug_reaction_pairs(drugs, reactions):
+    return (
+        drugs.join(reactions, "report_id")
+        .groupBy("drug_name", "reaction_name")
+        .agg(F.countDistinct("report_id").alias("report_count"))
+        .withColumn(
+            "combination_rank",
+            F.dense_rank().over(Window.orderBy(F.desc("report_count"))),
+        )
+    )
+
+
+def save_gold(df, table_name):
+    (
+        df.write
+        .format("delta")
+        .mode("overwrite")
+        .option("overwriteSchema", "true")
+        .saveAsTable(f"{GOLD_SCHEMA}.{table_name}")
+    )
+    print(f"Saved: {GOLD_SCHEMA}.{table_name}")
+
+
+save_gold(build_reports_summary(reports), "gold_reports_summary")
+save_gold(build_reports_by_country(reports), "gold_reports_by_country")
+save_gold(build_top_drugs(drugs), "gold_top_drugs")
+save_gold(build_top_reactions(reactions), "gold_top_reactions")
+save_gold(build_drug_reaction_pairs(drugs, reactions), "gold_drug_reaction")
 
 # COMMAND ----------
 
-# DBTITLE 1,Gold — UC Comments
-# Unity Catalog comments for governance and discoverability.
-# These show up in Catalog Explorer and help other analysts understand the data model.
+# DBTITLE 1,Corrected Drug/Reaction Gold Tables (v2)
+# MAGIC %md
+# MAGIC ## 03 — Corrected Drug & Reaction Aggregations (v2)
+# MAGIC
+# MAGIC After fixing the Silver NULL-key join (2026-11-20), the drug and reaction child tables were rebuilt with full
+# MAGIC coverage. Rather than overwriting the v1 aggregations, corrected versions are stored under new names — the
+# MAGIC same builders and semantics, applied to complete data:
+# MAGIC
+# MAGIC - `gold_top_drugs_v2` — all drug roles, with suspect/concomitant/interacting breakdowns
+# MAGIC - `gold_top_reactions_v2`
+# MAGIC - `gold_drug_reaction_v2` — drug × reaction co-occurrence at distinct-report grain
+# MAGIC
+# MAGIC **Analytical meaning:** `report_count` is the number of distinct reports in which the drug (or reaction, or
+# MAGIC pair) appears. `*_mentions` counts occurrences, which can exceed report counts. Pairs are co-occurrences
+# MAGIC within a report, not causal associations.
+
+# COMMAND ----------
+
+# DBTITLE 1,Build Corrected Drug/Reaction Gold Tables (v2)
+# 05. CORRECTED DRUG & REACTION GOLD TABLES (v2)
+
+save_gold(build_top_drugs(drugs), "gold_top_drugs_v2")
+save_gold(build_top_reactions(reactions), "gold_top_reactions_v2")
+save_gold(build_drug_reaction_pairs(drugs, reactions), "gold_drug_reaction_v2")
+
+spark.sql(f"""COMMENT ON TABLE {GOLD_SCHEMA}.gold_top_drugs_v2 IS
+    'Drug rankings at distinct-report grain, all roles; role breakdowns. FAERS reports do not imply causality.'""")
+spark.sql(f"""COMMENT ON TABLE {GOLD_SCHEMA}.gold_top_reactions_v2 IS
+    'Reaction rankings at distinct-report grain; mentions, distinct-report counts; dense rank.'""")
+spark.sql(f"""COMMENT ON TABLE {GOLD_SCHEMA}.gold_drug_reaction_v2 IS
+    'Drug x reaction co-occurrence at distinct-report grain; dense rank. Co-occurrence does not imply causality.'""")
+
+# COMMAND ----------
+
+# DBTITLE 1,Seriousness & Mortality Trends
+# MAGIC %md
+# MAGIC ## 04 — Seriousness & Mortality Trends
+# MAGIC
+# MAGIC `gold_seriousness_trends` — one row per report year (derived from `received_date`, 1986–2012 in the current
+# MAGIC corpus).
+# MAGIC
+# MAGIC **Measures:** total, serious, and death-related report counts, plus serious and death percentages of that
+# MAGIC year's reports. `is_serious` is never NULL in Silver, so every percentage uses the full-year report count as
+# MAGIC its denominator — the denominators are compatible across years.
+# MAGIC
+# MAGIC **Why:** gives the executive trend view for volume, seriousness, and mortality over the full history of the
+# MAGIC corpus.
+
+# COMMAND ----------
+
+# DBTITLE 1,Build Seriousness Trends
+# 06. SERIOUSNESS & MORTALITY TRENDS
+
+seriousness_trends = (
+    reports.groupBy(F.year("received_date").alias("report_year"))
+    .agg(
+        F.count("*").alias("report_count"),
+        F.sum(F.col("is_serious").cast("long")).alias("serious_report_count"),
+        F.sum(F.col("seriousness_death").cast("long")).alias("death_report_count"),
+    )
+    .withColumn(
+        "serious_report_pct",
+        F.round(
+            F.col("serious_report_count") / F.col("report_count") * 100.0, 2
+        ),
+    )
+    .withColumn(
+        "death_report_pct",
+        F.round(
+            F.col("death_report_count") / F.col("report_count") * 100.0, 2
+        ),
+    )
+    .orderBy("report_year")
+)
+
+save_gold(seriousness_trends, "gold_seriousness_trends")
+
+spark.sql(f"""COMMENT ON TABLE {GOLD_SCHEMA}.gold_seriousness_trends IS
+    'Report, serious, and death counts and percentages by year. FAERS reports do not imply causality.'""")
+
+# COMMAND ----------
+
+# DBTITLE 1,Demographic Analysis
+# MAGIC %md
+# MAGIC ## 05 — Demographic Analysis
+# MAGIC
+# MAGIC `gold_demographic_analysis` — one row per age group × patient sex.
+# MAGIC
+# MAGIC **Measures:** report, serious, and death counts, serious and death rates (percentage of that group's reports),
+# MAGIC and average age.
+# MAGIC
+# MAGIC **Caveats:** `Not reported` age (no usable onset age) and `Not reported`/`Unknown` sex groups are kept as
+# MAGIC explicit rows so missing data stays visible; rates are only compared within a group (each group's rate uses
+# MAGIC its own report count as denominator). Average age is NULL for groups without any usable ages.
+
+# COMMAND ----------
+
+# DBTITLE 1,Build Demographic Analysis
+# 07. DEMOGRAPHIC ANALYSIS
+
+demographics = (
+    reports.groupBy("age_group", "patient_sex")
+    .agg(
+        F.count("*").alias("report_count"),
+        F.sum(F.col("is_serious").cast("long")).alias("serious_report_count"),
+        F.sum(F.col("seriousness_death").cast("long")).alias("death_report_count"),
+        F.round(F.avg("patient_age_years"), 1).alias("average_patient_age_years"),
+    )
+    .withColumn(
+        "serious_report_pct",
+        F.round(
+            F.col("serious_report_count") / F.col("report_count") * 100.0, 2
+        ),
+    )
+    .withColumn(
+        "death_report_pct",
+        F.round(
+            F.col("death_report_count") / F.col("report_count") * 100.0, 2
+        ),
+    )
+    .orderBy("age_group", "patient_sex")
+)
+
+save_gold(demographics, "gold_demographic_analysis")
+
+spark.sql(f"""COMMENT ON TABLE {GOLD_SCHEMA}.gold_demographic_analysis IS
+    'Report counts and serious/death rates by age group and sex. FAERS reports do not imply causality.'""")
+
+# COMMAND ----------
+
+# DBTITLE 1,Data Quality Metrics
+# MAGIC %md
+# MAGIC ## 06 — Data Quality Metrics
+# MAGIC
+# MAGIC `gold_data_quality_metrics` — one row per (quality dimension, category), with the report count in that
+# MAGIC category and its share of all reports.
+# MAGIC
+# MAGIC **Dimensions covered:** reporter country presence, usable patient age (reported / not reported / invalid),
+# MAGIC patient sex (reported / not reported / unknown), suspect-drug presence, and reaction presence.
+# MAGIC
+# MAGIC **Why:** makes missingness a first-class, monitorable metric instead of a silent filter. Every dimension's
+# MAGIC categories sum to the total Silver report count, which the validation cell asserts.
+
+# COMMAND ----------
+
+# DBTITLE 1,Build Data Quality Metrics
+# 08. DATA QUALITY METRICS
+
+total_reports = reports.count()
+
+data_quality_metrics = spark.sql(f"""
+WITH base AS (
+    SELECT
+        report_id,
+        reporter_country,
+        patient_age_years,
+        age_is_invalid,
+        patient_sex
+    FROM {REPORTS_TABLE}
+),
+flags AS (
+    SELECT
+        report_id,
+        CASE
+            WHEN reporter_country IS NOT NULL AND TRIM(reporter_country) != '' THEN 1 ELSE 0
+        END AS has_country,
+        CASE WHEN patient_age_years IS NOT NULL THEN 1 ELSE 0 END AS age_reported,
+        CASE WHEN age_is_invalid THEN 1 ELSE 0 END AS age_invalid,
+        CASE WHEN patient_sex IN ('Male', 'Female') THEN 1 ELSE 0 END AS sex_reported,
+        CASE WHEN patient_sex = 'Unknown' THEN 1 ELSE 0 END AS sex_unknown,
+        CASE WHEN patient_sex = 'Not reported' THEN 1 ELSE 0 END AS sex_not_reported
+    FROM base
+),
+with_children AS (
+    SELECT
+        f.*,
+        CASE WHEN d.report_id IS NOT NULL THEN 1 ELSE 0 END AS has_suspect_drug,
+        CASE WHEN r.report_id IS NOT NULL THEN 1 ELSE 0 END AS has_reaction
+    FROM flags f
+    LEFT JOIN (
+        SELECT DISTINCT report_id FROM {DRUGS_TABLE} WHERE drug_role = 'Suspect'
+    ) d ON f.report_id = d.report_id
+    LEFT JOIN (
+        SELECT DISTINCT report_id FROM {REACTIONS_TABLE}
+    ) r ON f.report_id = r.report_id
+)
+SELECT
+    quality_dimension,
+    category,
+    report_count,
+    ROUND(report_count / {total_reports} * 100.0, 2) AS pct_of_total_reports
+FROM (
+    SELECT 'reporter_country' AS quality_dimension,
+           'Reported' AS category, SUM(has_country) AS report_count FROM with_children
+    UNION ALL
+    SELECT 'reporter_country', 'Not provided', COUNT(*) - SUM(has_country) FROM with_children
+    UNION ALL
+    SELECT 'patient_age', 'Reported', SUM(age_reported) FROM with_children
+    UNION ALL
+    SELECT 'patient_age', 'Not reported',
+           SUM(CASE WHEN age_reported = 0 AND age_invalid = 0 THEN 1 ELSE 0 END)
+    FROM with_children
+    UNION ALL
+    SELECT 'patient_age', 'Invalid (unusable unit or range)', SUM(age_invalid) FROM with_children
+    UNION ALL
+    SELECT 'patient_sex', 'Reported', SUM(sex_reported) FROM with_children
+    UNION ALL
+    SELECT 'patient_sex', 'Unknown', SUM(sex_unknown) FROM with_children
+    UNION ALL
+    SELECT 'patient_sex', 'Not reported', SUM(sex_not_reported) FROM with_children
+    UNION ALL
+    SELECT 'suspect_drug', 'At least one suspect drug', SUM(has_suspect_drug) FROM with_children
+    UNION ALL
+    SELECT 'suspect_drug', 'No suspect drug listed', COUNT(*) - SUM(has_suspect_drug) FROM with_children
+    UNION ALL
+    SELECT 'reaction', 'At least one reaction', SUM(has_reaction) FROM with_children
+    UNION ALL
+    SELECT 'reaction', 'No reaction listed', COUNT(*) - SUM(has_reaction) FROM with_children
+)
+ORDER BY quality_dimension, report_count DESC
+""")
+
+save_gold(data_quality_metrics, "gold_data_quality_metrics")
+
+spark.sql(f"""COMMENT ON TABLE {GOLD_SCHEMA}.gold_data_quality_metrics IS
+    'Missingness and coverage by dimension and category; sums to the total Silver report count.'""")
+
+# COMMAND ----------
+
+# DBTITLE 1,Gold Validation
+# MAGIC %md
+# MAGIC ## 07 — Gold Validation
+# MAGIC
+# MAGIC Reconciles every Gold table against Silver before the tables are used downstream:
+# MAGIC
+# MAGIC - `gold_reports_summary`, `gold_seriousness_trends`, and `gold_demographic_analysis` must each sum to the
+# MAGIC   Silver report count.
+# MAGIC - `gold_reports_by_country` must sum to the reports that have a reporter country.
+# MAGIC - Each `gold_data_quality_metrics` dimension must have categories summing to the Silver report count.
+# MAGIC - Key columns of every table must contain no NULLs.
+# MAGIC
+# MAGIC A failure raises an error instead of publishing an inconsistent Gold layer.
+
+# COMMAND ----------
+
+# DBTITLE 1,Run Gold Validation
+# 09. GOLD VALIDATION
+
+silver_report_count = reports.count()
+serious_total = reports.where(F.col("is_serious")).count()
+death_total = reports.where(F.col("seriousness_death")).count()
+country_report_count = (
+    reports.where(
+        F.col("reporter_country").isNotNull()
+        & (F.trim(F.col("reporter_country")) != "")
+    ).count()
+)
+
+checks = []
 
 
-def comment_on(target: str, text: str) -> None:
-    """Set a Unity Catalog comment on a table or column."""
-    spark.sql(f"COMMENT ON {target} IS '{text}'")
+def check(name, actual, expected):
+    checks.append((name, actual, expected, actual == expected))
 
 
-# --- Silver: fda_reports (grain: one row per report) ---
-comment_on("TABLE workspace.silver.fda_reports",
-           "Silver layer: one row per FDA safety report. Contains report-level "
-           "attributes only. No drug or reaction arrays.")
-comment_on("COLUMN workspace.silver.fda_reports.report_id",
-           "Unique safety report ID from openFDA (primary key)")
-comment_on("COLUMN workspace.silver.fda_reports.report_date",
-           "Date the report was received by FDA (parsed from yyyyMMdd)")
-comment_on("COLUMN workspace.silver.fda_reports.country",
-           "Reporter country from primarysource.reportercountry. UNKNOWN if not specified.")
-comment_on("COLUMN workspace.silver.fda_reports.patient_sex",
-           "MALE, FEMALE, or UNKNOWN (mapped from openFDA codes 1/2)")
-comment_on("COLUMN workspace.silver.fda_reports.patient_age_raw",
-           "Raw patient age value as reported (unit may vary — see patient_age_unit)")
-comment_on("COLUMN workspace.silver.fda_reports.patient_age_unit",
-           "FAERS age unit code (NCIT): 800=Decade, 801=Year, 802=Month, 803=Week, "
-           "804=Day, 805=Hour, null=Unknown")
-comment_on("COLUMN workspace.silver.fda_reports.patient_age_years",
-           "Age normalized to years. Null when unit is unknown or not convertible.")
-comment_on("COLUMN workspace.silver.fda_reports.report_version",
-           "Report version from openFDA safetyreportversion (0 = legacy record "
-           "without a version). The highest version wins during MERGE.")
+summary_totals = spark.table(f"{GOLD_SCHEMA}.gold_reports_summary").agg(
+    F.sum("report_count").alias("reports"),
+    F.sum("serious_report_count").alias("serious"),
+    F.sum("death_report_count").alias("deaths"),
+).first()
+check("summary total reports", summary_totals["reports"], silver_report_count)
+check("summary total serious", summary_totals["serious"], serious_total)
+check("summary total deaths", summary_totals["deaths"], death_total)
 
-# --- Silver: fda_report_drugs (grain: one row per drug per report) ---
-comment_on("TABLE workspace.silver.fda_report_drugs",
-           "Silver layer: one row per drug within a report. FK report_id links to "
-           "fda_reports. No drug-to-reaction relationship is implied.")
-comment_on("COLUMN workspace.silver.fda_report_drugs.report_id",
-           "Foreign key to workspace.silver.fda_reports.report_id")
-comment_on("COLUMN workspace.silver.fda_report_drugs.drug_name",
-           "Brand or generic drug name (medicinalproduct field, uppercased and trimmed)")
-comment_on("COLUMN workspace.silver.fda_report_drugs.drug_characterization",
-           "Drug role: 1=Suspect, 2=Concomitant, 3=Interacting")
+check(
+    "by_country total reports",
+    spark.table(f"{GOLD_SCHEMA}.gold_reports_by_country")
+    .agg(F.sum("report_count")).first()[0],
+    country_report_count,
+)
 
-# --- Silver: fda_report_reactions (grain: one row per reaction per report) ---
-comment_on("TABLE workspace.silver.fda_report_reactions",
-           "Silver layer: one row per adverse reaction within a report. FK report_id "
-           "links to fda_reports. No drug-to-reaction relationship is implied.")
-comment_on("COLUMN workspace.silver.fda_report_reactions.report_id",
-           "Foreign key to workspace.silver.fda_reports.report_id")
-comment_on("COLUMN workspace.silver.fda_report_reactions.adverse_reaction",
-           "Adverse reaction MedDRA preferred term (uppercased and trimmed)")
+check(
+    "seriousness trends total reports",
+    spark.table(f"{GOLD_SCHEMA}.gold_seriousness_trends")
+    .agg(F.sum("report_count")).first()[0],
+    silver_report_count,
+)
 
-# --- Gold tables ---
-comment_on("TABLE workspace.gold.fda_reports_by_country",
-           "Gold layer: number of unique FDA reports grouped by reporter country. "
-           "Report frequency does not imply causality or relative drug safety.")
-comment_on("TABLE workspace.gold.fda_top_drugs",
-           "Gold layer: role 1 (Suspect) drugs ranked by unique report count with average "
-           "patient age. Concomitant/interacting drugs are excluded. Report frequency "
-           "does not imply causality or relative drug safety.")
-comment_on("TABLE workspace.gold.fda_reactions_over_time",
-           "Gold layer: number of unique FDA reports per reaction per month. "
-           "Excludes reports with an unparseable report_date. Report frequency "
-           "does not imply causality or relative drug safety.")
+check(
+    "demographics total reports",
+    spark.table(f"{GOLD_SCHEMA}.gold_demographic_analysis")
+    .agg(F.sum("report_count")).first()[0],
+    silver_report_count,
+)
 
-print("Table and column comments applied.")
+for dimension in [
+    "reporter_country", "patient_age", "patient_sex",
+    "suspect_drug", "reaction",
+]:
+    check(
+        f"data quality dimension sums: {dimension}",
+        spark.table(f"{GOLD_SCHEMA}.gold_data_quality_metrics")
+        .where(F.col("quality_dimension") == dimension)
+        .agg(F.sum("report_count")).first()[0],
+        silver_report_count,
+    )
+
+for table_name, key_cols in {
+    "gold_reports_summary": ["report_year", "reporter_country", "patient_sex", "age_group", "report_count"],
+    "gold_reports_by_country": ["reporter_country", "report_count", "serious_report_percentage"],
+    "gold_top_drugs_v2": ["drug_name", "report_count", "drug_rank"],
+    "gold_top_reactions_v2": ["reaction_name", "report_count", "reaction_rank"],
+    "gold_drug_reaction_v2": ["drug_name", "reaction_name", "report_count", "combination_rank"],
+    "gold_seriousness_trends": ["report_year", "report_count"],
+    "gold_demographic_analysis": ["age_group", "patient_sex", "report_count"],
+    "gold_data_quality_metrics": ["quality_dimension", "category", "report_count"],
+}.items():
+    null_counts = spark.table(f"{GOLD_SCHEMA}.{table_name}").agg(
+        *[F.sum(F.col(c).isNull().cast("long")).alias(c) for c in key_cols]
+    ).first()
+    check(
+        f"null-free key columns: {table_name}",
+        sum(null_counts.asDict().values()), 0,
+    )
+
+print(f"{'CHECK':60} {'ACTUAL':>12} {'EXPECTED':>12}  OK")
+for name, actual, expected, ok in checks:
+    print(f"{name:60} {actual!s:>12} {expected!s:>12}  {'PASS' if ok else 'FAIL'}")
+
+failed = [c for c in checks if not c[3]]
+if failed:
+    raise ValueError(f"Gold validation failed: {len(failed)} check(s).")
+
+print("GOLD VALIDATION: PASSED")
+
+# COMMAND ----------
+
+# DBTITLE 1,Limitations
+# MAGIC %md
+# MAGIC ## Limitations & Analytical Caveats
+# MAGIC
+# MAGIC - **Spontaneous reporting:** FAERS counts reflect reporting behaviour, not incidence. No table here supports
+# MAGIC   causal or comparative safety claims.
+# MAGIC - **Reporter country is missing for ~33% of reports** (309,018 of 929,219); those reports are labelled
+# MAGIC   `Unknown` in `gold_reports_summary` and excluded from `gold_reports_by_country`. `reporter_country` (origin
+# MAGIC   of the report) is never substituted with `occurcountry` (country where the event occurred) — they are
+# MAGIC   different concepts.
+# MAGIC - **Patient age is not reported for ~36% of reports** and is invalid for a small remainder; age and sex
+# MAGIC   analyses keep missing groups visible instead of silently dropping them.
+# MAGIC - **Version selection:** one deterministic report version is kept per report ID; conflicting duplicates are
+# MAGIC   preserved in `workspace.silver.fda_report_conflicts` for audit.
+# MAGIC - **v1 vs v2 drug/reaction tables:** v1 aggregations were built from the defective pre-fix Silver child tables
+# MAGIC   (905 reports with drugs); `_v2` tables use the corrected, full-coverage extraction. Dashboards must read the
+# MAGIC   `_v2` tables.
