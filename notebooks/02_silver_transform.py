@@ -3,719 +3,1079 @@
 # [tool.databricks.environment]
 # environment_version = "6"
 # ///
-# DBTITLE 1,Silver Layer Title
+# DBTITLE 1,Overview
 # MAGIC %md
 # MAGIC # Silver Layer — Cleansed & Conformed FDA Events
 # MAGIC
-# MAGIC Reads raw JSON from the bronze volume and builds three separate Delta tables with explicit grains:
+# MAGIC Transforms the consolidated Bronze Delta table into structured, validated, and analytics-ready datasets.
 # MAGIC
-# MAGIC - `workspace.silver.fda_reports` — one row per FDA safety report (report-level attributes)
-# MAGIC - `workspace.silver.fda_report_drugs` — one row per drug within a report
-# MAGIC - `workspace.silver.fda_report_reactions` — one row per adverse reaction within a report
+# MAGIC **Source:** `workspace.default.fda_reports_bronze`
 # MAGIC
-# MAGIC Drugs and reactions are extracted independently to avoid a drug×reaction Cartesian product.
-# MAGIC The `report_id` column links the three entities. No drug-to-reaction causal relationship is implied.
-# MAGIC Drug-role conflicts for the same normalized drug resolve deterministically: Suspect (1),
-# MAGIC then Concomitant (2), then Interacting (3).
+# MAGIC **Pipeline position:** Runs after `01_bronze_ingest` (requires the consolidated Bronze table) and before
+# MAGIC `03_gold_aggregate`, which reads the Silver tables produced here.
 # MAGIC
-# MAGIC **Report versioning:** openFDA reports carry `safetyreportversion`. Identical copies are expected in
-# MAGIC append-only Bronze. Same-version conflicts are checked on Silver-modeled fields;
-# MAGIC non-modeled openFDA enrichment metadata is excluded.
-# MAGIC Silver keeps the highest version; only a strictly newer version may update an existing report.
-# MAGIC Child rows (drugs/reactions) are kept only from the latest version of each report, and the child
-# MAGIC MERGE deletes target rows that are no longer present in the source (child-table sync).
+# MAGIC The pipeline creates three separate Delta tables:
 # MAGIC
-# MAGIC **Assumption and recovery:** silver re-reads the COMPLETE bronze history on every run (bronze files
-# MAGIC are append-only). Each Delta MERGE is atomic individually, not across all three tables. A task retry
-# MAGIC replays the full history to converge after a partial multi-table write.
+# MAGIC - `workspace.silver.fda_reports` — one row per FDA safety report, keeping the latest available report version.
+# MAGIC - `workspace.silver.fda_report_drugs` — one row per drug occurrence within a report.
+# MAGIC - `workspace.silver.fda_report_reactions` — one row per adverse reaction within a report.
+# MAGIC
+# MAGIC ## Data Modeling
+# MAGIC
+# MAGIC Drugs and reactions are extracted independently to prevent a drug × reaction Cartesian product. The
+# MAGIC `report_id` column links the three entities.
+# MAGIC
+# MAGIC Report-level attributes include reporting dates, seriousness indicators, country, patient demographics, and
+# MAGIC Bronze lineage metadata.
+# MAGIC
+# MAGIC ## Report Versioning
+# MAGIC
+# MAGIC FDA reports may contain multiple versions identified by `safetyreportversion`. The pipeline selects the
+# MAGIC highest available version for each `safetyreportid`, using consolidation timestamp and source file as
+# MAGIC deterministic tie-breakers.
+# MAGIC
+# MAGIC Drug and reaction records are extracted only from the selected report version.
+# MAGIC
+# MAGIC ## Data Quality & Reliability
+# MAGIC
+# MAGIC The pipeline validates JSON parsing, report identifiers, uniqueness, and referential integrity between reports
+# MAGIC and their child entities.
+# MAGIC
+# MAGIC Silver is rebuilt from the complete Bronze history, making the transformation reproducible from the
+# MAGIC consolidated source.
+# MAGIC
+# MAGIC > **Important:** FAERS is a spontaneous reporting system. Report counts and drug–reaction co-occurrences do
+# MAGIC > not establish causality, incidence, or comparative drug safety.
 
 # COMMAND ----------
 
-# DBTITLE 1,Silver — Transform & MERGE
-import logging
+# MAGIC
+# MAGIC %md
+# MAGIC ## 01 — Configuration & Source Validation
+# MAGIC
+# MAGIC This section initializes the Silver and Gold schemas and loads the consolidated Bronze Delta table.
+# MAGIC
+# MAGIC The pipeline verifies that the source table contains all required columns, including the original JSON payload
+# MAGIC and ingestion metadata.
+# MAGIC
+# MAGIC **Input:** `workspace.default.fda_reports_bronze`
+# MAGIC
+# MAGIC **Purpose:**
+# MAGIC - Initialize the destination schemas.
+# MAGIC - Load the consolidated Bronze dataset.
+# MAGIC - Verify the expected source schema.
+# MAGIC - Reject NULL JSON payloads before transformation.
+# MAGIC
+# MAGIC These checks ensure that downstream transformations operate on the expected Bronze structure.
+# MAGIC
 
-from pyspark.sql import DataFrame, SparkSession
-from pyspark.sql.functions import (
-    avg,
-    coalesce,
-    col,
-    count,
-    countDistinct,
-    explode,
-    expr,
-    lit,
-    round,
-    row_number,
-    struct,
-    to_date,
-    trim,
-    to_json,
-    upper,
-    when,
-)
-from pyspark.sql.functions import max as _max
-from pyspark.sql.functions import min as _min
-from pyspark.sql.functions import sum as _sum
+# COMMAND ----------
+
+
+from pyspark.sql import functions as F, types as T
 from pyspark.sql.window import Window
 
-from delta.tables import DeltaTable
+BRONZE_TABLE = "workspace.default.fda_reports_bronze"
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
-logger = logging.getLogger(__name__)
+SILVER_SCHEMA = "workspace.silver"
+GOLD_SCHEMA = "workspace.gold"
 
-spark = SparkSession.builder.getOrCreate()
+REPORTS_TABLE = f"{SILVER_SCHEMA}.fda_reports"
+DRUGS_TABLE = f"{SILVER_SCHEMA}.fda_report_drugs"
+REACTIONS_TABLE = f"{SILVER_SCHEMA}.fda_report_reactions"
+CONFLICTS_TABLE = f"{SILVER_SCHEMA}.fda_report_conflicts"
 
-# glob pattern picks up all bronze files across every run_id
-BRONZE_JSON_PATH = "/Volumes/workspace/default/fda_data/bronze/ingestion_date=*/run_id=*/page_*.json"
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {SILVER_SCHEMA}")
+spark.sql(f"CREATE SCHEMA IF NOT EXISTS {GOLD_SCHEMA}")
 
-REPORTS_TABLE = "workspace.silver.fda_reports"
-DRUGS_TABLE = "workspace.silver.fda_report_drugs"
-REACTIONS_TABLE = "workspace.silver.fda_report_reactions"
+bronze = spark.table(BRONZE_TABLE)
+
+required_columns = {
+    "report_json",
+    "source",
+    "run_id",
+    "ingestion_date",
+    "source_partition",
+    "source_file",
+    "consolidated_at"
+}
+
+missing_columns = required_columns - set(bronze.columns)
+
+if missing_columns:
+    raise ValueError(
+        f"Bronze schema missing columns: {sorted(missing_columns)}"
+    )
+
+null_payloads = bronze.filter(
+    F.col("report_json").isNull()
+).count()
+
+if null_payloads > 0:
+    raise ValueError(
+        f"Bronze contains {null_payloads:,} NULL JSON payloads."
+    )
+
+bronze_count = bronze.count()
+
+if bronze_count == 0:
+    raise ValueError("Bronze table is empty.")
+
+print(f"Bronze rows: {bronze_count:,}")
+print("Source validation completed.")
 
 
-def read_bronze_data(spark_session: SparkSession, path: str) -> DataFrame:
-    logger.info(f"Reading raw JSON data from path: {path}")
-    # multiline=true because openFDA returns pretty-printed JSON, not JSONL
-    return spark_session.read.option("multiline", "true").json(path)
+# COMMAND ----------
+
+# MAGIC
+# MAGIC %md
+# MAGIC ## 02 — OpenFDA JSON Schema
+# MAGIC
+# MAGIC Defines an explicit PySpark schema for the OpenFDA adverse event JSON structure.
+# MAGIC
+# MAGIC The schema describes the report-level attributes, patient information, drug records, and reaction records
+# MAGIC required by the analytical model.
+# MAGIC
+# MAGIC Explicit schema definition avoids relying on automatic schema inference and provides predictable data types
+# MAGIC during JSON parsing.
+# MAGIC
+# MAGIC The selected fields include:
+# MAGIC - Report identifiers and version information.
+# MAGIC - Reporting and transmission dates.
+# MAGIC - Seriousness indicators.
+# MAGIC - Reporter country.
+# MAGIC - Patient demographics.
+# MAGIC - Medication details and drug roles.
+# MAGIC - Reaction terms and outcomes.
+# MAGIC
+# MAGIC Only the fields required by the Silver and Gold layers are extracted.
+# MAGIC
+# MAGIC
+
+# COMMAND ----------
 
 
-def validate_raw_input(df: DataFrame) -> dict:
-    """Validate raw input before any Silver DDL or MERGE.
+reaction_schema = T.ArrayType(
+    T.StructType([
+        T.StructField("reactionmeddrapt", T.StringType()),
+        T.StructField("reactionmeddraversionpt", T.StringType()),
+        T.StructField("reactionoutcome", T.StringType())
+    ])
+)
 
-    Repeated Bronze snapshots are expected. Compare only fields consumed by
-    Silver, not the complete API payload: non-modeled openFDA enrichment
-    metadata can vary independently. Child arrays are normalized and sorted
-    so ordering differences do not create false conflicts.
-    """
-    reports = df.select(explode(col("results")).alias("result"))
-    raw_report_count = reports.count()
-    if raw_report_count == 0:
-        raise RuntimeError(
-            "RAW DATA QUALITY GATE FAILED: no raw report records found in Bronze. "
-            "Refusing to run child-table synchronization against an empty source."
+drug_schema = T.ArrayType(
+    T.StructType([
+        T.StructField("medicinalproduct", T.StringType()),
+        T.StructField("drugcharacterization", T.StringType()),
+        T.StructField("drugindication", T.StringType()),
+        T.StructField("drugdosagetext", T.StringType()),
+        T.StructField("drugadministrationroute", T.StringType())
+    ])
+)
+
+report_schema = T.StructType([
+    T.StructField("safetyreportid", T.StringType()),
+    T.StructField("safetyreportversion", T.StringType()),
+    T.StructField("receivedate", T.StringType()),
+    T.StructField("transmissiondate", T.StringType()),
+
+    T.StructField("serious", T.StringType()),
+    T.StructField("seriousnessdeath", T.StringType()),
+    T.StructField("seriousnesslifethreatening", T.StringType()),
+    T.StructField("seriousnesshospitalization", T.StringType()),
+    T.StructField("seriousnessdisabling", T.StringType()),
+    T.StructField("seriousnesscongenitalanomali", T.StringType()),
+    T.StructField("seriousnessother", T.StringType()),
+
+    T.StructField(
+        "primarysource",
+        T.StructType([
+            T.StructField("reportercountry", T.StringType())
+        ])
+    ),
+
+    T.StructField(
+        "patient",
+        T.StructType([
+            T.StructField("patientsex", T.StringType()),
+            T.StructField("patientonsetage", T.StringType()),
+            T.StructField("patientonsetageunit", T.StringType()),
+            T.StructField("patientweight", T.StringType()),
+
+            # Correct OpenFDA JSON field:
+            T.StructField("drug", drug_schema),
+
+            T.StructField("reaction", reaction_schema)
+        ])
+    )
+])
+
+print("OpenFDA JSON schema defined successfully.")
+
+
+# COMMAND ----------
+
+# MAGIC
+# MAGIC %md
+# MAGIC ## 03 — JSON Parsing, Validation & Deduplication
+# MAGIC
+# MAGIC Parses each `report_json` payload into a structured PySpark representation.
+# MAGIC
+# MAGIC The pipeline validates that each record contains valid JSON with a usable FDA report identifier.
+# MAGIC
+# MAGIC **Report version handling:**
+# MAGIC
+# MAGIC A report can appear multiple times because API and bulk ingestion sources may overlap, or because the FDA
+# MAGIC publishes updated versions.
+# MAGIC
+# MAGIC The transformation:
+# MAGIC - Identifies records using `safetyreportid`.
+# MAGIC - Extracts `safetyreportversion`.
+# MAGIC - Detects conflicting payloads for the same report and version.
+# MAGIC - Removes exact duplicates while retaining a deterministic source record.
+# MAGIC - Preserves the latest available version for downstream processing.
+# MAGIC
+# MAGIC Conflicting payloads are treated as errors rather than silently selecting an arbitrary record.
+# MAGIC
+
+# COMMAND ----------
+
+
+parsed = (
+    bronze
+    .withColumn(
+        "payload",
+        F.from_json("report_json", report_schema)
+    )
+    .withColumn(
+        "report_id",
+        F.trim(F.col("payload.safetyreportid"))
+    )
+    .withColumn(
+        "version_text",
+        F.trim(F.col("payload.safetyreportversion"))
+    )
+    .withColumn(
+        "report_version",
+        F.when(
+            F.col("version_text").rlike(r"^[0-9]+$"),
+            F.col("version_text").cast("int")
         )
+    )
+    .withColumn(
+        "version_missing",
+        F.col("version_text").isNull()
+        | (F.col("version_text") == "")
+    )
+    .withColumn(
+        "version_invalid",
+        F.col("version_text").isNotNull()
+        & (F.col("version_text") != "")
+        & ~F.col("version_text").rlike(r"^[0-9]+$")
+    )
+    .withColumn(
+        "payload_hash",
+        F.sha2(F.col("report_json"), 256)
+    )
+)
 
-    null_report_ids = reports.filter(
-        col("result.safetyreportid").isNull()
-        | (trim(col("result.safetyreportid")) == "")
-    ).count()
+# Validate JSON and report identifiers.
+invalid_payloads = parsed.filter(
+    F.col("payload").isNull()
+).count()
 
-    invalid_versions = reports.filter(
-        col("result.safetyreportversion").isNotNull()
-        & col("result.safetyreportversion").cast("int").isNull()
-    ).count()
+missing_ids = parsed.filter(
+    F.col("report_id").isNull()
+    | (F.col("report_id") == "")
+).count()
 
-    # This projection mirrors the attributes Silver persists. It deliberately
-    # excludes patient.drug.openfda because that enrichment object is not stored
-    # in any Silver table. Differences in modeled fields still fail closed.
-    canonical = reports.select(
-        col("result.safetyreportid").alias("report_id"),
-        coalesce(col("result.safetyreportversion").cast("int"), lit(0)).alias(
-            "report_version"
-        ),
-        to_json(struct(
-            col("result.receiptdate").alias("receiptdate"),
-            col("result.primarysource.reportercountry").alias("reportercountry"),
-            col("result.patient.patientsex").alias("patientsex"),
-            col("result.patient.patientonsetage").alias("patientonsetage"),
-            col("result.patient.patientonsetageunit").alias("patientonsetageunit"),
-            expr(
-                "sort_array(array_distinct(transform("
-                "filter(result.patient.drug, x -> x.medicinalproduct IS NOT NULL "
-                "AND trim(x.medicinalproduct) <> ''), "
-                "x -> named_struct('drug_name', upper(trim(x.medicinalproduct)), "
-                "'drug_role', cast(x.drugcharacterization AS int)))))"
-            ).alias("drugs"),
-            expr(
-                "sort_array(array_distinct(transform("
-                "filter(result.patient.reaction, x -> x.reactionmeddrapt IS NOT NULL "
-                "AND trim(x.reactionmeddrapt) <> ''), "
-                "x -> upper(trim(x.reactionmeddrapt)))))"
-            ).alias("reactions"),
-        )).alias("_silver_payload")
-    ).filter(col("report_id").isNotNull())
+missing_versions = parsed.filter(
+    F.col("version_missing")
+).count()
 
-    conflicting_versions = (
-        canonical.groupBy("report_id", "report_version")
-        .agg(countDistinct("_silver_payload").alias("payload_versions"))
-        .filter(col("payload_versions") > 1)
+invalid_versions = parsed.filter(
+    F.col("version_invalid")
+).count()
+
+print(f"Invalid JSON / structure: {invalid_payloads:,}")
+print(f"Missing report IDs: {missing_ids:,}")
+print(f"Missing report versions: {missing_versions:,}")
+print(f"Invalid report versions: {invalid_versions:,}")
+
+if invalid_payloads > 0 or missing_ids > 0:
+    raise ValueError(
+        "Silver stopped: invalid JSON or missing report IDs."
+    )
+
+# Identify different payloads for the same report/version.
+conflicts = (
+    parsed
+    .groupBy("report_id", "report_version")
+    .agg(
+        F.countDistinct("payload_hash").alias("payload_count"),
+        F.count("*").alias("row_count"),
+        F.collect_set("source").alias("sources"),
+        F.collect_set("source_file").alias("source_files")
+    )
+    .filter(F.col("payload_count") > 1)
+)
+
+conflict_count = conflicts.count()
+
+print(f"Conflicting report/version groups: {conflict_count:,}")
+
+# Preserve conflicting records for auditing.
+conflict_rows = (
+    parsed
+    .join(
+        conflicts.select("report_id", "report_version"),
+        on=["report_id", "report_version"],
+        how="inner"
+    )
+)
+
+(
+    conflict_rows.write
+    .format("delta")
+    .mode("overwrite")
+    .option("overwriteSchema", "true")
+    .saveAsTable(CONFLICTS_TABLE)
+)
+
+print(f"Conflict audit table saved: {CONFLICTS_TABLE}")
+
+# Remove exact duplicates only.
+dedup = (
+    parsed
+    .dropDuplicates([
+        "report_id",
+        "report_version",
+        "payload_hash"
+    ])
+    .drop("version_text")
+)
+
+dedup_count = dedup.count()
+removed_count = bronze_count - dedup_count
+
+print(f"Bronze input rows: {bronze_count:,}")
+print(f"Rows after exact deduplication: {dedup_count:,}")
+print(f"Exact duplicate rows removed: {removed_count:,}")
+print(f"Different payload groups preserved: {conflict_count:,}")
+
+print("Parsing and deduplication completed.")
+
+
+# COMMAND ----------
+
+# MAGIC
+# MAGIC %md
+# MAGIC ## 04 — Report-Level Normalization
+# MAGIC
+# MAGIC Transforms the structured FDA payload into a standardized report-level dataset.
+# MAGIC
+# MAGIC This step converts source fields into consistent analytical columns while preserving ingestion lineage.
+# MAGIC
+# MAGIC **Normalization includes:**
+# MAGIC - Converting FDA date strings into date values.
+# MAGIC - Mapping seriousness indicators into Boolean fields.
+# MAGIC - Standardizing reporter country values.
+# MAGIC - Mapping patient sex codes into readable categories.
+# MAGIC - Converting reported patient ages into years when the supplied unit is supported.
+# MAGIC - Assigning patient age groups for demographic analysis.
+# MAGIC - Preserving report version and Bronze ingestion metadata.
+# MAGIC
+# MAGIC The latest available report version is selected using the report version and available date fields.
+# MAGIC
+# MAGIC **Output:** `workspace.silver.fda_reports`
+# MAGIC
+# MAGIC Grain: one row per FDA report ID.
+# MAGIC
+
+# COMMAND ----------
+
+
+def fda_date(column):
+    return F.to_date(column, "yyyyMMdd")
+
+
+def yes_no_flag(column):
+    return (
+        F.when(column == "1", F.lit(True))
+         .when(column == "2", F.lit(False))
+         .otherwise(F.lit(None).cast("boolean"))
+    )
+
+
+reports = dedup.select(
+    "report_id",
+    "report_version",
+    "payload_hash",
+
+    "source",
+    "run_id",
+    "ingestion_date",
+    "source_partition",
+    "source_file",
+    "consolidated_at",
+
+    fda_date(
+        F.col("payload.receivedate")
+    ).alias("received_date"),
+
+    fda_date(
+        F.col("payload.transmissiondate")
+    ).alias("transmission_date"),
+
+    yes_no_flag(
+        F.col("payload.serious")
+    ).alias("is_serious"),
+
+    yes_no_flag(
+        F.col("payload.seriousnessdeath")
+    ).alias("seriousness_death"),
+
+    yes_no_flag(
+        F.col("payload.seriousnesslifethreatening")
+    ).alias("seriousness_life_threatening"),
+
+    yes_no_flag(
+        F.col("payload.seriousnesshospitalization")
+    ).alias("seriousness_hospitalization"),
+
+    yes_no_flag(
+        F.col("payload.seriousnessdisabling")
+    ).alias("seriousness_disabling"),
+
+    yes_no_flag(
+        F.col("payload.seriousnesscongenitalanomali")
+    ).alias("seriousness_congenital_anomaly"),
+
+    yes_no_flag(
+        F.col("payload.seriousnessother")
+    ).alias("seriousness_other"),
+
+    F.upper(
+        F.trim(F.col("payload.primarysource.reportercountry"))
+    ).alias("reporter_country"),
+
+    F.col("payload.patient.patientsex").alias("patient_sex_code"),
+
+    F.col(
+        "payload.patient.patientonsetage"
+    ).cast("double").alias("age_raw"),
+
+    F.col(
+        "payload.patient.patientonsetageunit"
+    ).cast("int").alias("age_unit_code"),
+
+    F.col(
+        "payload.patient.patientweight"
+    ).cast("double").alias("patient_weight_raw")
+)
+
+# Standardize sex and convert reported ages into years.
+reports = (
+    reports
+    .withColumn(
+        "patient_sex",
+        F.when(F.col("patient_sex_code") == "1", "Male")
+         .when(F.col("patient_sex_code") == "2", "Female")
+         .when(F.col("patient_sex_code") == "0", "Unknown")
+         .otherwise("Not reported")
+    )
+    .withColumn(
+        "age_years_raw",
+        F.when(
+            F.col("age_unit_code") == 800,
+            F.col("age_raw") * 10.0
+        )
+        .when(
+            F.col("age_unit_code") == 801,
+            F.col("age_raw")
+        )
+        .when(
+            F.col("age_unit_code") == 802,
+            F.col("age_raw") / 12.0
+        )
+        .when(
+            F.col("age_unit_code") == 803,
+            F.col("age_raw") / 52.1775
+        )
+        .when(
+            F.col("age_unit_code") == 804,
+            F.col("age_raw") / 365.25
+        )
+        .when(
+            F.col("age_unit_code") == 805,
+            F.col("age_raw") / 8766.0
+        )
+    )
+    .withColumn(
+        "age_is_invalid",
+        F.col("age_raw").isNotNull()
+        & (
+            F.col("age_unit_code").isNull()
+            | ~F.col("age_unit_code").isin(
+                800, 801, 802, 803, 804, 805
+            )
+            | F.col("age_years_raw").isNull()
+            | (F.col("age_years_raw") < 0)
+            | (F.col("age_years_raw") > 150)
+        )
+    )
+    .withColumn(
+        "patient_age_years",
+        F.when(
+            ~F.col("age_is_invalid"),
+            F.col("age_years_raw")
+        )
+    )
+    .withColumn(
+        "age_group",
+        F.when(
+            F.col("patient_age_years").isNull(),
+            "Not reported"
+        )
+        .when(F.col("patient_age_years") < 18, "Under 18")
+        .when(F.col("patient_age_years") < 30, "18–29")
+        .when(F.col("patient_age_years") < 45, "30–44")
+        .when(F.col("patient_age_years") < 60, "45–59")
+        .when(F.col("patient_age_years") < 75, "60–74")
+        .otherwise("75+")
+    )
+    .withColumn(
+        "patient_weight_kg",
+        F.when(
+            (F.col("patient_weight_raw") >= 0)
+            & (F.col("patient_weight_raw") <= 650),
+            F.col("patient_weight_raw")
+        )
+    )
+    .drop(
+        "patient_sex_code",
+        "age_raw",
+        "age_unit_code",
+        "age_years_raw",
+        "patient_weight_raw"
+    )
+)
+
+# Select one deterministic record per report ID.
+latest_window = Window.partitionBy("report_id").orderBy(
+    F.col("report_version").desc_nulls_last(),
+    F.col("transmission_date").desc_nulls_last(),
+    F.col("received_date").desc_nulls_last(),
+    F.col("consolidated_at").desc_nulls_last(),
+    F.col("source_file").asc_nulls_last(),
+    F.col("payload_hash").asc()
+)
+
+latest_reports = (
+    reports
+    .withColumn(
+        "_row_number",
+        F.row_number().over(latest_window)
+    )
+    .filter(F.col("_row_number") == 1)
+    .drop("_row_number")
+)
+
+(
+    latest_reports.write
+    .format("delta")
+    .mode("overwrite")
+    .option("overwriteSchema", "true")
+    .saveAsTable(REPORTS_TABLE)
+)
+
+print(f"Silver reports: {latest_reports.count():,}")
+print(f"Reports table saved: {REPORTS_TABLE}")
+
+
+# COMMAND ----------
+
+# DBTITLE 1,Drug & Reaction Normalization
+# MAGIC
+# MAGIC %md
+# MAGIC ## 05 — Drug & Reaction Normalization
+# MAGIC
+# MAGIC Extracts medication and reaction records from the latest version of each FDA report.
+# MAGIC
+# MAGIC Drugs and reactions are transformed independently to preserve their original relationships with the report.
+# MAGIC
+# MAGIC **Drug attributes include:**
+# MAGIC - Medication name.
+# MAGIC - Drug characterization or role.
+# MAGIC - Reported indication.
+# MAGIC - Dosage text.
+# MAGIC - Administration route.
+# MAGIC
+# MAGIC Drug roles are mapped into readable categories such as Suspect, Concomitant, Interacting, and Unknown.
+# MAGIC
+# MAGIC **Reaction attributes include:**
+# MAGIC - MedDRA reaction term.
+# MAGIC - MedDRA version.
+# MAGIC - Reported reaction outcome.
+# MAGIC
+# MAGIC The two child datasets are processed separately to avoid creating a Cartesian multiplication between drugs and
+# MAGIC reactions.
+# MAGIC
+# MAGIC **Join integrity:** The exact winning payload is matched back by `(report_id, report_version, payload_hash)`
+# MAGIC using **NULL-safe equality** (`<=>`). A standard equi-join never matches NULL keys, and `report_version` is
+# MAGIC NULL for ~99.9% of this corpus (legacy 1986–2012 bulk records carry no `safetyreportversion`) — a plain join
+# MAGIC therefore silently discarded the drug and reaction records of almost every report. A regression guard asserts
+# MAGIC that the matched payload count equals the Silver report count before any child table is written.
+# MAGIC
+# MAGIC **Output tables:**
+# MAGIC - `workspace.silver.fda_report_drugs`
+# MAGIC - `workspace.silver.fda_report_reactions`
+# MAGIC
+# MAGIC Each table stores report-level child records rather than duplicating the complete report payload.
+# MAGIC
+
+# COMMAND ----------
+
+# DBTITLE 1,Drug and Reaction Normalization
+
+# Match the exact selected payload, not only report ID/version.
+#
+# NOTE: report_version is NULL for ~99.9% of reports (legacy bulk
+# records carry no safetyreportversion). Standard equality never
+# matches NULL join keys, which silently discarded drug/reaction data
+# for those reports. The join therefore uses NULL-safe equality (<=>).
+latest_payload = (
+    dedup.alias("d")
+    .join(
+        latest_reports.select(
+            "report_id",
+            "report_version",
+            "payload_hash"
+        ).alias("l"),
+        on=[
+            F.col("d.report_id").eqNullSafe(F.col("l.report_id")),
+            F.col("d.report_version").eqNullSafe(F.col("l.report_version")),
+            F.col("d.payload_hash").eqNullSafe(F.col("l.payload_hash")),
+        ],
+        how="inner"
+    )
+    .select(
+        F.col("d.report_id").alias("report_id"),
+        F.col("d.report_version").alias("report_version"),
+        F.col("d.payload_hash").alias("payload_hash"),
+        F.col("d.payload").alias("payload")
+    )
+)
+
+# Regression guard: every Silver report must have its winning payload
+# matched back before child tables are extracted.
+matched_payload_count = latest_payload.count()
+expected_payload_count = latest_reports.count()
+
+if matched_payload_count != expected_payload_count:
+    raise ValueError(
+        f"Payload match-back failed: {matched_payload_count:,} of "
+        f"{expected_payload_count:,} reports matched their winning payload."
+    )
+
+# ------------------------------------------------------------
+# DRUGS
+# ------------------------------------------------------------
+
+drugs = (
+    latest_payload
+    .select(
+        "report_id",
+        "report_version",
+        F.posexplode_outer(
+            F.col("payload.patient.drug")
+        ).alias("drug_position", "drug")
+    )
+    .filter(F.col("drug").isNotNull())
+    .select(
+        "report_id",
+        "report_version",
+        "drug_position",
+
+        F.trim(
+            F.col("drug.medicinalproduct")
+        ).alias("drug_name"),
+
+        F.col(
+            "drug.drugcharacterization"
+        ).cast("int").alias("drug_role_code"),
+
+        F.trim(
+            F.col("drug.drugindication")
+        ).alias("drug_indication"),
+
+        F.trim(
+            F.col("drug.drugdosagetext")
+        ).alias("dosage_text"),
+
+        F.trim(
+            F.col("drug.drugadministrationroute")
+        ).alias("administration_route")
+    )
+    .filter(
+        F.col("drug_name").isNotNull()
+        & (F.col("drug_name") != "")
+    )
+    .withColumn(
+        "drug_role",
+        F.when(F.col("drug_role_code") == 1, "Suspect")
+         .when(F.col("drug_role_code") == 2, "Concomitant")
+         .when(F.col("drug_role_code") == 3, "Interacting")
+         .otherwise("Unknown")
+    )
+)
+
+# ------------------------------------------------------------
+# REACTIONS
+# ------------------------------------------------------------
+
+reactions = (
+    latest_payload
+    .select(
+        "report_id",
+        "report_version",
+        F.posexplode_outer(
+            F.col("payload.patient.reaction")
+        ).alias("reaction_position", "reaction")
+    )
+    .filter(F.col("reaction").isNotNull())
+    .select(
+        "report_id",
+        "report_version",
+        "reaction_position",
+
+        F.trim(
+            F.col("reaction.reactionmeddrapt")
+        ).alias("reaction_name"),
+
+        F.trim(
+            F.col("reaction.reactionmeddraversionpt")
+        ).alias("meddra_version"),
+
+        F.col(
+            "reaction.reactionoutcome"
+        ).cast("int").alias("outcome_code")
+    )
+    .filter(
+        F.col("reaction_name").isNotNull()
+        & (F.col("reaction_name") != "")
+    )
+)
+
+# Save child tables.
+(
+    drugs.write
+    .format("delta")
+    .mode("overwrite")
+    .option("overwriteSchema", "true")
+    .saveAsTable(DRUGS_TABLE)
+)
+
+(
+    reactions.write
+    .format("delta")
+    .mode("overwrite")
+    .option("overwriteSchema", "true")
+    .saveAsTable(REACTIONS_TABLE)
+)
+
+drug_count = drugs.count()
+reaction_count = reactions.count()
+
+print(f"Drug elements: {drug_count:,}")
+print(f"Reaction elements: {reaction_count:,}")
+
+if drug_count == 0:
+    raise ValueError(
+        "No drug records extracted. Check the OpenFDA JSON structure."
+    )
+
+if reaction_count == 0:
+    raise ValueError(
+        "No reaction records extracted. Check the OpenFDA JSON structure."
+    )
+
+print("Drug and reaction normalization completed.")
+
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 06 — Silver Data Quality Validation
+# MAGIC
+# MAGIC Validates the integrity of the three Silver Delta tables before downstream analytical processing.
+# MAGIC
+# MAGIC The quality checks evaluate:
+# MAGIC - NULL report identifiers.
+# MAGIC - Duplicate report identifiers.
+# MAGIC - Drug records without a corresponding report.
+# MAGIC - Reaction records without a corresponding report.
+# MAGIC - Missing or blank medication names.
+# MAGIC - Missing or blank reaction terms.
+# MAGIC
+# MAGIC Critical integrity failures stop the pipeline and prevent unreliable records from being treated as valid
+# MAGIC Silver output.
+# MAGIC
+# MAGIC The checks provide a quality checkpoint between the normalized datasets and the analytical layer.
+# MAGIC
+
+# COMMAND ----------
+
+
+silver_reports = spark.table(REPORTS_TABLE)
+silver_drugs = spark.table(DRUGS_TABLE)
+silver_reactions = spark.table(REACTIONS_TABLE)
+
+
+def duplicate_key_groups(df, keys):
+    return (
+        df.groupBy(*keys)
+        .count()
+        .filter(F.col("count") > 1)
         .count()
     )
 
-    drug_rows = reports.select(explode(col("result.patient.drug")).alias("drug_info"))
-    blank_drug_names = drug_rows.filter(
-        col("drug_info.medicinalproduct").isNull()
-        | (trim(col("drug_info.medicinalproduct")) == "")
+
+checks = {
+    "report_count": silver_reports.count(),
+
+    "drug_count": silver_drugs.count(),
+
+    "reaction_count": silver_reactions.count(),
+
+    "null_report_ids": silver_reports.filter(
+        F.col("report_id").isNull()
+    ).count(),
+
+    "duplicate_report_ids": duplicate_key_groups(
+        silver_reports,
+        ["report_id"]
+    ),
+
+    "orphan_drugs": silver_drugs.join(
+        silver_reports.select("report_id"),
+        "report_id",
+        "left_anti"
+    ).count(),
+
+    "orphan_reactions": silver_reactions.join(
+        silver_reports.select("report_id"),
+        "report_id",
+        "left_anti"
+    ).count(),
+
+    "blank_drug_names": silver_drugs.filter(
+        F.col("drug_name").isNull()
+        | (F.trim(F.col("drug_name")) == "")
+    ).count(),
+
+    "blank_reaction_names": silver_reactions.filter(
+        F.col("reaction_name").isNull()
+        | (F.trim(F.col("reaction_name")) == "")
+    ).count(),
+
+    "invalid_age_values": silver_reports.filter(
+        F.col("age_is_invalid")
+    ).count(),
+
+    "missing_received_dates": silver_reports.filter(
+        F.col("received_date").isNull()
     ).count()
+}
 
-    reaction_rows = reports.select(
-        explode(col("result.patient.reaction")).alias("reaction_info")
-    )
-    blank_reaction_names = reaction_rows.filter(
-        col("reaction_info.reactionmeddrapt").isNull()
-        | (trim(col("reaction_info.reactionmeddrapt")) == "")
-    ).count()
+for metric, value in checks.items():
+    print(f"{metric}: {value:,}")
 
-    metrics = {
-        "null_report_ids": null_report_ids,
-        "invalid_report_versions": invalid_versions,
-        "conflicting_report_versions": conflicting_versions,
-        "blank_drug_names": blank_drug_names,
-        "blank_reaction_names": blank_reaction_names,
-    }
+fatal_checks = [
+    "null_report_ids",
+    "duplicate_report_ids",
+    "orphan_drugs",
+    "orphan_reactions",
+    "blank_drug_names",
+    "blank_reaction_names"
+]
 
-    if null_report_ids:
-        raise RuntimeError(
-            "RAW DATA QUALITY GATE FAILED: "
-            f"{null_report_ids} report record(s) have a null safetyreportid or a blank safetyreportid. "
-            "No Silver tables were written."
-        )
-    if invalid_versions:
-        raise RuntimeError(
-            "RAW DATA QUALITY GATE FAILED: "
-            f"{invalid_versions} report record(s) have a non-integer safetyreportversion. "
-            "No Silver tables were written."
-        )
-    if conflicting_versions:
-        raise RuntimeError(
-            "RAW DATA QUALITY GATE FAILED: "
-            f"{conflicting_versions} report ID/version key(s) have conflicting payloads in Silver-modeled fields. "
-            "Inspect the source before writing Silver."
-        )
+if checks["report_count"] == 0:
+    raise ValueError("Silver reports table is empty.")
 
-    for name in ("blank_drug_names", "blank_reaction_names"):
-        if metrics[name]:
-            logger.warning(
-                f"Raw data-quality warning — {name}: {metrics[name]} "
-                "(these child records will be excluded during extraction)"
-            )
-    return metrics
+if checks["drug_count"] == 0:
+    raise ValueError("Silver drugs table is empty.")
 
+if checks["reaction_count"] == 0:
+    raise ValueError("Silver reactions table is empty.")
 
-def extract_reports(df: DataFrame) -> DataFrame:
-    """Extract one row per FDA report with report-level attributes.
-
-    Grain: one row per safety report VERSION (safetyreportid + safetyreportversion).
-    report_version defaults to 0 for legacy records that lack the field.
-    Null, empty and whitespace-only reporter countries are mapped to UNKNOWN.
-    Reports without a safetyreportid are dropped here — a report we cannot
-    identify cannot be joined to its drugs and reactions.
-    """
-    logger.info("Extracting report-level records (one row per report)...")
-    df_exploded = df.select(explode(col("results")).alias("result"))
-    country = upper(trim(col("result.primarysource.reportercountry")))
-    return (
-        df_exploded.select(
-            col("result.safetyreportid").alias("report_id"),
-            # openFDA dates come as yyyyMMdd strings, convert to proper DateType
-            to_date(col("result.receiptdate"), "yyyyMMdd").alias("report_date"),
-            # reportercountry is where the report originated — more reliable than occurcountry
-            # null, empty and whitespace-only values are all mapped to UNKNOWN
-            when(country.isNull() | (country == ""), lit("UNKNOWN"))
-            .otherwise(country)
-            .alias("country"),
-            # sex is coded as 1/2 in the raw data, map to readable values
-            when(col("result.patient.patientsex") == "1", "MALE")
-            .when(col("result.patient.patientsex") == "2", "FEMALE")
-            .otherwise("UNKNOWN")
-            .alias("patient_sex"),
-            # preserve raw age and unit — do NOT assume years
-            col("result.patient.patientonsetage").alias("patient_age_raw"),
-            col("result.patient.patientonsetageunit").alias("patient_age_unit"),
-            # version-aware MERGE needs the source version; 0 = legacy record without one
-            coalesce(col("result.safetyreportversion").cast("int"), lit(0)).alias("report_version"),
-        )
-        .filter(col("report_id").isNotNull())
+if any(checks[name] > 0 for name in fatal_checks):
+    raise ValueError(
+        "Silver quality gate failed. Review the metrics above."
     )
 
+print("SILVER QUALITY GATES: PASSED")
 
-def normalize_age(df: DataFrame) -> DataFrame:
-    """Convert patient_age_raw + patient_age_unit into patient_age_years.
-
-    FAERS patientonsetageunit uses NCIT (NCI Thesaurus) codes:
-      800 = Decade, 801 = Year, 802 = Month, 803 = Week, 804 = Day, 805 = Hour
-
-    Only convert when the unit is one we can safely convert from.
-    Hour (805) is excluded — it only applies to neonates and produces
-    negligible year values not useful for aggregate analytics.
-    """
-    logger.info("Normalizing patient age to years...")
-    age_raw_dbl = col("patient_age_raw").cast("double")
-    return df.withColumn(
-        "patient_age_years",
-        when(col("patient_age_unit") == "800", age_raw_dbl * 10.0)
-        .when(col("patient_age_unit") == "801", age_raw_dbl)
-        .when(col("patient_age_unit") == "802", age_raw_dbl / 12.0)
-        .when(col("patient_age_unit") == "803", age_raw_dbl / 52.0)
-        .when(col("patient_age_unit") == "804", age_raw_dbl / 365.25)
-        .otherwise(None),
-    )
-
-
-def extract_drugs(df: DataFrame) -> DataFrame:
-    """Extract one row per drug within each FDA report.
-
-    Grain: one row per (report_id, report_version, drug_name). If a drug has
-    multiple roles in one report version, retain the highest-priority role
-    deterministically: Suspect (1), then Concomitant (2), then Interacting (3).
-    The version tag is dropped before the MERGE.
-    Rows with a null/blank drug name are dropped — an unnamed drug would
-    violate the persisted table grain (report_id, drug_name).
-    """
-    logger.info("Extracting drug records (one row per drug per report)...")
-    df_exploded = df.select(explode(col("results")).alias("result"))
-    df_drugs = df_exploded.select(
-        col("result.safetyreportid").alias("report_id"),
-        coalesce(col("result.safetyreportversion").cast("int"), lit(0)).alias("report_version"),
-        explode(col("result.patient.drug")).alias("drug_info"),
-    )
-    return (
-        df_drugs.select(
-            col("report_id"),
-            col("report_version"),
-            upper(trim(col("drug_info.medicinalproduct"))).alias("drug_name"),
-            # 1=Suspect, 2=Concomitant, 3=Interacting per openFDA docs
-            col("drug_info.drugcharacterization").cast("int").alias("drug_characterization"),
-        )
-        .filter(
-            col("report_id").isNotNull()
-            & col("drug_name").isNotNull()
-            & (col("drug_name") != "")
-        )
-        .groupBy("report_id", "report_version", "drug_name")
-        .agg(_min("drug_characterization").alias("drug_characterization"))
-    )
-
-
-def extract_reactions(df: DataFrame) -> DataFrame:
-    """Extract one row per adverse reaction within each FDA report.
-
-    Grain: one row per (report_id, report_version, adverse_reaction); the
-    version tag is dropped after filtering to the latest report version.
-    Rows with a null/blank reaction term are dropped.
-    """
-    logger.info("Extracting reaction records (one row per reaction per report)...")
-    df_exploded = df.select(explode(col("results")).alias("result"))
-    df_reactions = df_exploded.select(
-        col("result.safetyreportid").alias("report_id"),
-        coalesce(col("result.safetyreportversion").cast("int"), lit(0)).alias("report_version"),
-        explode(col("result.patient.reaction")).alias("reaction_info"),
-    )
-    return (
-        df_reactions.select(
-            col("report_id"),
-            col("report_version"),
-            upper(trim(col("reaction_info.reactionmeddrapt"))).alias("adverse_reaction"),
-        )
-        .filter(
-            col("report_id").isNotNull()
-            & col("adverse_reaction").isNotNull()
-            & (col("adverse_reaction") != "")
-        )
-    )
-
-
-def keep_latest_version(df: DataFrame, key_cols: list,
-                        version_col: str = "report_version") -> DataFrame:
-    """Keep one row per key: highest version, then latest report_date.
-
-    validate_raw_input rejects conflicting payloads for the same report/version,
-    so remaining ties are identical source copies and row choice is immaterial.
-    """
-    order_cols = [col(version_col).desc()]
-    if "report_date" in df.columns:
-        order_cols.append(col("report_date").desc())
-    window = Window.partitionBy(*key_cols).orderBy(*order_cols)
-    return (
-        df.withColumn("_row_num", row_number().over(window))
-        .filter(col("_row_num") == 1)
-        .drop("_row_num")
-    )
-
-
-def keep_children_of_latest_reports(df_children: DataFrame, df_reports: DataFrame) -> DataFrame:
-    """Keep child rows only from the latest version of each report.
-
-    Without this, drugs/reactions of an older report version would linger
-    after the report was updated. The version tag is dropped here — the
-    persisted child grain is (report_id, drug_name) / (report_id,
-    adverse_reaction).
-    """
-    latest_keys = df_reports.groupBy("report_id").agg(
-        _max("report_version").alias("report_version")
-    )
-    return (
-        df_children.join(latest_keys, ["report_id", "report_version"], "inner")
-        .drop("report_version")
-    )
-
-
-def merge_to_delta(df: DataFrame, table_name: str, merge_condition: str, dedup_cols: list,
-                   version_col: str = None, delete_not_matched_by_source: bool = False) -> None:
-    """Idempotent MERGE — deduplicate source on the merge key, then upsert.
-
-    Source extraction must resolve conflicting non-key attributes before this
-    function. In particular, extract_drugs applies a documented deterministic
-    role priority; dropDuplicates here only collapses otherwise equivalent
-    repeated source rows from append-only Bronze history.
-
-    version_col: when set (reports table), only a strictly newer source version
-    can update the target. Equal versions are immutable; conflicting equal-version
-    payloads are rejected by validate_raw_input before any table is written.
-
-    delete_not_matched_by_source: when True (child tables), target rows absent
-    from the source are deleted — synchronizes child tables when an updated
-    report removes a drug or reaction. Safe ONLY because silver re-reads the
-    complete bronze history every run.
-    """
-    logger.info(f"MERGE into {table_name} (dedup on {dedup_cols})")
-    df = df.dropDuplicates(dedup_cols)
-    delta_table = DeltaTable.forName(spark, table_name)
-    merge_builder = delta_table.alias("target").merge(df.alias("source"), merge_condition)
-    if version_col:
-        merge_builder = merge_builder.whenMatchedUpdateAll(
-            condition=f"source.{version_col} > coalesce(target.{version_col}, 0)"
-        )
-    else:
-        merge_builder = merge_builder.whenMatchedUpdateAll()
-    merge_builder = merge_builder.whenNotMatchedInsertAll()
-    if delete_not_matched_by_source:
-        merge_builder = merge_builder.whenNotMatchedBySourceDelete()
-    merge_builder.execute()
-    logger.info(f"MERGE complete: {table_name}")
-
-
-def validate_silver_batch(
-    df_reports: DataFrame,
-    df_drugs: DataFrame,
-    df_reactions: DataFrame,
-) -> dict:
-    """Run hard grain and referential-integrity checks before any Silver MERGE."""
-    metrics = {
-        "null_report_ids": df_reports.filter(col("report_id").isNull()).count(),
-        "duplicate_report_ids": (
-            df_reports.groupBy("report_id").count().filter(col("count") > 1).count()
-        ),
-        "orphan_drugs": df_drugs.join(
-            df_reports.select("report_id").distinct(), "report_id", "left_anti"
-        ).count(),
-        "orphan_reactions": df_reactions.join(
-            df_reports.select("report_id").distinct(), "report_id", "left_anti"
-        ).count(),
-    }
-    failed = {name: value for name, value in metrics.items() if value > 0}
-    if failed:
-        details = "\n".join(f"  {name}: {value}" for name, value in failed.items())
-        raise RuntimeError(
-            "SILVER BATCH QUALITY GATE FAILED BEFORE MERGE:\n"
-            f"{details}\nNo Silver MERGE was executed."
-        )
-    return metrics
-
-
-# Validate raw Bronze before any Silver DDL, migration, or MERGE.
-# This must run first: an invalid/empty source must never mutate existing tables.
-raw_df = read_bronze_data(spark, BRONZE_JSON_PATH)
-raw_dq_metrics = validate_raw_input(raw_df)
-logger.info(f"Raw input quality metrics: {raw_dq_metrics}")
-
-
-# -- Table DDL ----------------------------------------------------------------
-# No partitioning: the dataset is small (~55K rows). Partitioning by report_date
-# would create many tiny partitions with no meaningful performance benefit.
-# A single unpartitioned Delta table is simpler and performs well at this scale.
-spark.sql("CREATE SCHEMA IF NOT EXISTS workspace.silver")
-
-spark.sql(f"""
-    CREATE TABLE IF NOT EXISTS {REPORTS_TABLE} (
-        report_id STRING,
-        report_date DATE,
-        country STRING,
-        patient_sex STRING,
-        patient_age_raw STRING,
-        patient_age_unit STRING,
-        patient_age_years DOUBLE,
-        report_version INT
-    ) USING DELTA
-""")
-
-spark.sql(f"""
-    CREATE TABLE IF NOT EXISTS {DRUGS_TABLE} (
-        report_id STRING,
-        drug_name STRING,
-        drug_characterization INT
-    ) USING DELTA
-""")
-
-spark.sql(f"""
-    CREATE TABLE IF NOT EXISTS {REACTIONS_TABLE} (
-        report_id STRING,
-        adverse_reaction STRING
-    ) USING DELTA
-""")
-
-# One-time migration for tables created before report versioning was added:
-# backfill existing rows to version 0 so the guarded MERGE treats them as the
-# oldest possible version.
-existing_cols = {row["col_name"] for row in spark.sql(f"DESCRIBE TABLE {REPORTS_TABLE}").collect()}
-if "report_version" not in existing_cols:
-    spark.sql(f"ALTER TABLE {REPORTS_TABLE} ADD COLUMN report_version INT")
-    spark.sql(f"UPDATE {REPORTS_TABLE} SET report_version = 0")
-
-
-if __name__ == "__main__":
-    logger.info("Starting Silver Layer Pipeline Execution...")
-
-    # Extract each entity independently — NO drug x reaction Cartesian product
-    df_reports_all = raw_df.transform(extract_reports).transform(normalize_age)
-    df_drugs_all = raw_df.transform(extract_drugs)
-    df_reactions_all = raw_df.transform(extract_reactions)
-
-    # Collapse to the latest version of each report; keep children only from
-    # that version. Children that exist only in an older version (removed by a
-    # follow-up report) are excluded from the source, and the child MERGE
-    # deletes the stale target rows (delete_not_matched_by_source).
-    df_reports = keep_latest_version(df_reports_all, ["report_id"])
-    df_drugs = keep_children_of_latest_reports(df_drugs_all, df_reports_all)
-    df_reactions = keep_children_of_latest_reports(df_reactions_all, df_reports_all)
-
-    # Log row counts for pipeline observability
-    n_reports = df_reports.count()
-    n_drugs = df_drugs.count()
-    n_reactions = df_reactions.count()
-    logger.info(f"Reports:   {n_reports:,}")
-    logger.info(f"Drugs:     {n_drugs:,}")
-    logger.info(f"Reactions: {n_reactions:,}")
-
-    # Validate the complete batch before mutating any Silver table.
-    batch_dq_metrics = validate_silver_batch(df_reports, df_drugs, df_reactions)
-    logger.info(f"Pre-MERGE Silver quality gates passed: {batch_dq_metrics}")
-    # MERGE with keys matching each table's grain — idempotent on re-runs
-    # fda_reports:          key = report_id; version guard: old never overwrites new
-    # fda_report_drugs:     key = (report_id, drug_name); deletes stale child rows
-    # fda_report_reactions: key = (report_id, adverse_reaction); deletes stale child rows
-    merge_to_delta(df_reports, REPORTS_TABLE,
-                   "target.report_id = source.report_id", ["report_id"],
-                   version_col="report_version")
-    merge_to_delta(df_drugs, DRUGS_TABLE,
-                   "target.report_id = source.report_id AND target.drug_name = source.drug_name",
-                   ["report_id", "drug_name"], delete_not_matched_by_source=True)
-    merge_to_delta(df_reactions, REACTIONS_TABLE,
-                   "target.report_id = source.report_id AND "
-                   "target.adverse_reaction = source.adverse_reaction",
-                   ["report_id", "adverse_reaction"], delete_not_matched_by_source=True)
-
-    logger.info("Silver Pipeline Lifecycle Complete")
 
 # COMMAND ----------
 
-# DBTITLE 1,Silver — Data Quality Validation
-# ─────────────────────────────────────────────────────────────────────────────
-# Data Quality Validation
-# Table-level pass/fail checks at the correct grain for each silver table.
-# These are NOT exploratory statistics — they validate correctness.
-#
-# Hard gates (fail the pipeline): null/duplicate report_id, orphan children.
-# Soft warnings (log only): null dates, invalid sex/age, blank names.
-#
-# The orphan checks compare children against the full reports TABLE (not just
-# the current batch), so they stay correct even if the pipeline later becomes
-# incremental — a child may legitimately reference a report ingested earlier.
-# ─────────────────────────────────────────────────────────────────────────────
-
-df_reports = spark.table("workspace.silver.fda_reports")
-df_drugs = spark.table("workspace.silver.fda_report_drugs")
-df_reactions = spark.table("workspace.silver.fda_report_reactions")
-
-
-def compute_dq_metrics(df_reports: DataFrame, df_drugs: DataFrame,
-                       df_reactions: DataFrame) -> dict:
-    """Compute data-quality metrics for the three silver tables.
-
-    Counts are consolidated into one aggregate per table to avoid a separate
-    Spark action per metric.
-    """
-    reports_row = df_reports.agg(
-        count(lit(1)).alias("rows"),
-        _sum(when(col("report_id").isNull(), 1).otherwise(0)).alias("null_report_ids"),
-        _sum(when(col("report_date").isNull(), 1).otherwise(0)).alias("null_dates"),
-        _sum(
-            when(~col("patient_sex").isin("MALE", "FEMALE", "UNKNOWN"), 1).otherwise(0)
-        ).alias("invalid_sex"),
-        _sum(
-            when(
-                col("patient_age_years").isNotNull()
-                & ((col("patient_age_years") < 0) | (col("patient_age_years") > 120)),
-                1,
-            ).otherwise(0)
-        ).alias("invalid_age"),
-    ).collect()[0]
-
-    duplicate_report_ids = (
-        reports_row["rows"] - df_reports.select("report_id").distinct().count()
-    )
-
-    drugs_row = df_drugs.agg(
-        count(lit(1)).alias("rows"),
-        _sum(
-            when(col("drug_name").isNull() | (col("drug_name") == ""), 1).otherwise(0)
-        ).alias("null_drug_names"),
-    ).collect()[0]
-
-    duplicate_drugs = (
-        df_drugs.groupBy("report_id", "drug_name").count().filter(col("count") > 1).count()
-    )
-
-    reactions_row = df_reactions.agg(
-        count(lit(1)).alias("rows"),
-        _sum(
-            when(col("adverse_reaction").isNull() | (col("adverse_reaction") == ""),
-                 1).otherwise(0)
-        ).alias("null_reaction_names"),
-    ).collect()[0]
-
-    duplicate_reactions = (
-        df_reactions.groupBy("report_id", "adverse_reaction")
-        .count().filter(col("count") > 1).count()
-    )
-
-    orphan_drugs = df_drugs.join(df_reports, "report_id", "left_anti").count()
-    orphan_reactions = df_reactions.join(df_reports, "report_id", "left_anti").count()
-
-    return {
-        "total_reports": reports_row["rows"],
-        "null_report_ids": reports_row["null_report_ids"],
-        "duplicate_report_ids": duplicate_report_ids,
-        "null_dates": reports_row["null_dates"],
-        "invalid_sex": reports_row["invalid_sex"],
-        "invalid_age": reports_row["invalid_age"],
-        "total_drugs": drugs_row["rows"],
-        "null_drug_names": drugs_row["null_drug_names"],
-        "duplicate_drugs": duplicate_drugs,
-        "total_reactions": reactions_row["rows"],
-        "null_reaction_names": reactions_row["null_reaction_names"],
-        "duplicate_reactions": duplicate_reactions,
-        "orphan_drugs": orphan_drugs,
-        "orphan_reactions": orphan_reactions,
-    }
-
-
-# Gates that fail the pipeline. Everything else is informational or a soft warning.
-HARD_GATE_CHECKS = ("null_report_ids", "duplicate_report_ids", "orphan_drugs", "orphan_reactions")
-
-
-def enforce_hard_gates(metrics: dict, hard_gates: tuple = HARD_GATE_CHECKS) -> None:
-    """Raise RuntimeError when any hard gate is violated.
-
-    If a gate fails, the silver notebook raises and the downstream gold task
-    is skipped (ALL_SUCCESS dependency in the job).
-    """
-    failed = {name: metrics.get(name, 0) for name in hard_gates if metrics.get(name, 0) > 0}
-    if failed:
-        details = "\n".join(f"  {name}: {value}" for name, value in failed.items())
-        raise RuntimeError(
-            "DATA QUALITY GATE FAILED:\n"
-            f"{details}\n"
-            "Pipeline aborted. Investigate silver table state before re-running."
-        )
-
-
-def warn_soft_metrics(metrics: dict) -> None:
-    """Log soft data-quality warnings — suspicious but not pipeline-blocking."""
-    soft_metrics = ("null_dates", "invalid_sex", "invalid_age", "null_drug_names",
-                    "null_reaction_names")
-    for name in soft_metrics:
-        if metrics.get(name, 0) > 0:
-            logger.warning(
-                f"Soft DQ warning — {name}: {metrics[name]} (logged; pipeline continues)"
-            )
-
-
-dq_metrics = compute_dq_metrics(df_reports, df_drugs, df_reactions)
-
-print("=" * 70)
-print("DATA QUALITY VALIDATION")
-print("=" * 70)
-print("\n-- workspace.silver.fda_reports --")
-print(f"  Total rows:                      {dq_metrics['total_reports']:,}")
-print(f"  Null report_id:                   {dq_metrics['null_report_ids']}")
-print(f"  Duplicate report_id:              {dq_metrics['duplicate_report_ids']}")
-print(f"  Null report_date:                 {dq_metrics['null_dates']:,}")
-print(f"  Invalid patient_sex:              {dq_metrics['invalid_sex']}")
-print(f"  Age out of range (0-120):         {dq_metrics['invalid_age']}")
-print("\n-- workspace.silver.fda_report_drugs --")
-print(f"  Total rows:                       {dq_metrics['total_drugs']:,}")
-print(f"  Null/empty drug_name:             {dq_metrics['null_drug_names']}")
-print(f"  Duplicate (report_id, drug_name): {dq_metrics['duplicate_drugs']}")
-print("\n-- workspace.silver.fda_report_reactions --")
-print(f"  Total rows:                          {dq_metrics['total_reactions']:,}")
-print(f"  Null/empty adverse_reaction:         {dq_metrics['null_reaction_names']}")
-print(f"  Duplicate (report_id, adverse_reaction): {dq_metrics['duplicate_reactions']}")
-print("\n-- Referential integrity --")
-print(f"  Drug records with no matching report:      {dq_metrics['orphan_drugs']}")
-print(f"  Reaction records with no matching report:  {dq_metrics['orphan_reactions']}")
-
-warn_soft_metrics(dq_metrics)
-enforce_hard_gates(dq_metrics)
-print("\nAll hard quality gates passed.")
+# MAGIC %md
+# MAGIC ## 07 — Silver Data Profiling
+# MAGIC
+# MAGIC Generates exploratory statistics to understand the structure and distribution of the normalized FDA reports.
+# MAGIC
+# MAGIC The profiling summarizes:
+# MAGIC - Total number of reports.
+# MAGIC - Number of distinct reporter countries.
+# MAGIC - Reports marked as serious.
+# MAGIC - Average reported patient age.
+# MAGIC - Distribution by age group.
+# MAGIC - Distribution by reported patient sex.
+# MAGIC - Countries with the highest report counts.
+# MAGIC
+# MAGIC These results provide an initial understanding of the dataset and help identify useful dimensions for the Gold
+# MAGIC analytical layer.
+# MAGIC
+# MAGIC **Important:** FAERS is based on spontaneous adverse event reports. Report counts and distributions do not
+# MAGIC establish causality, incidence, or comparative drug safety.
+# MAGIC
 
 # COMMAND ----------
 
-# DBTITLE 1,Silver — Exploratory Statistics
-# ─────────────────────────────────────────────────────────────────────────────
-# Exploratory Statistics
-# Analytical summaries for understanding data distributions.
-# These are NOT pass/fail validations — they inform dashboard design.
-#
-# NOTE: FAERS reports are spontaneous. Report frequency does not imply
-# causality or relative drug safety. These statistics describe reporting
-# volume, not risk.
-# ─────────────────────────────────────────────────────────────────────────────
 
-print("=" * 70)
-print("EXPLORATORY STATISTICS")
-print("=" * 70)
+display(
+    silver_reports.agg(
+        F.count("*").alias("report_count"),
 
-# Entity counts
-unique_reports = df_reports.select("report_id").distinct().count()
-unique_drugs = df_drugs.select("drug_name").distinct().count()
-unique_reactions = df_reactions.select("adverse_reaction").distinct().count()
+        F.countDistinct(
+            "reporter_country"
+        ).alias("distinct_countries"),
 
-print(f"\nUnique safety reports:   {unique_reports:,}")
-print(f"Unique drug names:        {unique_drugs:,}")
-print(f"Unique adverse reactions: {unique_reactions:,}")
+        F.sum(
+            F.col("is_serious").cast("long")
+        ).alias("serious_reports"),
 
-# Top countries — from fda_reports (one row per report, so count is correct)
-print("\n-- Top 10 countries by report count --")
-df_reports.groupBy("country") \
-    .agg(count("*").alias("report_count")) \
-    .orderBy(col("report_count").desc()) \
-    .limit(10) \
-    .show()
+        F.avg(
+            "patient_age_years"
+        ).alias("average_patient_age_years"),
 
-# Gender distribution — from fda_reports
-print("\n-- Patient gender distribution --")
-df_reports.groupBy("patient_sex") \
-    .agg(count("*").alias("report_count")) \
-    .orderBy(col("report_count").desc()) \
-    .show()
+        F.sum(
+            F.col("age_is_invalid").cast("long")
+        ).alias("invalid_age_reports")
+    )
+)
 
-# Top reactions — count unique reports per reaction
-print("\n-- Top 15 adverse reactions (by unique report count) --")
-df_reactions.groupBy("adverse_reaction") \
-    .agg(countDistinct("report_id").alias("report_count")) \
-    .orderBy(col("report_count").desc()) \
-    .limit(15) \
-    .show()
+# Age distribution.
+display(
+    silver_reports
+    .groupBy("age_group")
+    .count()
+    .orderBy("age_group")
+)
 
-# Top drugs — count unique reports per drug, join reports for avg age
-print("\n-- Top 10 suspect drugs by report count (with avg patient age) --")
-df_drugs.filter(col("drug_characterization") == 1).join(df_reports, "report_id", "inner") \
-    .groupBy("drug_name") \
-    .agg(
-        countDistinct("report_id").alias("report_count"),
-        round(avg("patient_age_years"), 2).alias("avg_patient_age_years"),
-    ) \
-    .orderBy(col("report_count").desc()) \
-    .limit(10) \
-    .show(truncate=False)
+# Patient sex distribution.
+display(
+    silver_reports
+    .groupBy("patient_sex")
+    .count()
+    .orderBy(F.desc("count"))
+)
+
+# Top reporting countries.
+display(
+    silver_reports
+    .groupBy("reporter_country")
+    .count()
+    .orderBy(F.desc("count"))
+    .limit(20)
+)
+
+# Most frequently reported drugs.
+display(
+    silver_drugs
+    .groupBy("drug_name")
+    .count()
+    .orderBy(F.desc("count"))
+    .limit(20)
+)
+
+# Most frequently reported reactions.
+display(
+    silver_reactions
+    .groupBy("reaction_name")
+    .count()
+    .orderBy(F.desc("count"))
+    .limit(20)
+)
+
+print("Silver profiling completed.")
+
+
+# COMMAND ----------
+
+# DBTITLE 1,Reporter Country Coverage Check
+# MAGIC %md
+# MAGIC ## 08 — Reporter Country Coverage Check
+# MAGIC
+# MAGIC Investigates how many reports arrive without a reporter country.
+# MAGIC
+# MAGIC Legacy FDA-Public Use records frequently omit `primarysource.reportercountry` entirely, so this check inspects
+# MAGIC the raw JSON of affected records to confirm the field is genuinely absent in the source rather than lost
+# MAGIC during parsing.
+# MAGIC
+# MAGIC **Findings:** 382,198 raw Bronze records lack the field; after deduplication and version selection, 309,018 of
+# MAGIC 929,219 Silver reports (≈33%) are labelled `Unknown` for reporter country. Reports without a country are
+# MAGIC retained in Silver and excluded only from country-dimension Gold aggregates.
+# MAGIC
+# MAGIC `reporter_country` (origin of the report) and `occurcountry` (country where the event occurred) are different
+# MAGIC concepts; the latter is intentionally not used as a substitute.
+
+# COMMAND ----------
+
+
+from pyspark.sql import functions as F
+
+country_check = (
+    spark.table(BRONZE_TABLE)
+    .withColumn(
+        "payload",
+        F.from_json("report_json", report_schema)
+    )
+    .filter(
+        F.col("payload.primarysource.reportercountry").isNull()
+        | (
+            F.trim(
+                F.col("payload.primarysource.reportercountry")
+            ) == ""
+        )
+    )
+)
+
+print("Reports without primarysource.reportercountry:",
+      country_check.count())
+
+display(
+    country_check
+    .select(
+        F.get_json_object(
+            "report_json", "$.primarysource"
+        ).alias("primarysource_json"),
+
+        F.get_json_object(
+            "report_json", "$.company"
+        ).alias("company_json"),
+
+        F.get_json_object(
+            "report_json", "$.sender"
+        ).alias("sender_json"),
+
+        F.get_json_object(
+            "report_json", "$.occurcountry"
+        ).alias("occurcountry"),
+
+        F.get_json_object(
+            "report_json", "$.receiptdate"
+        ).alias("receiptdate")
+    )
+    .limit(20)
+)

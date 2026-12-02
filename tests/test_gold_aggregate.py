@@ -1,158 +1,148 @@
-"""Gold aggregate tests: distinct-count semantics, join fan-out safety,
-and null-date exclusion from the monthly trend.
+"""Gold aggregation tests: distinct-report grain, role breakdowns, and
+country filtering on the current silver schemas.
 """
 import datetime
 
 import pytest
 
-from pyspark.sql.types import (
-    DateType,
-    DoubleType,
-    IntegerType,
-    StringType,
-    StructField,
-    StructType,
-)
 
-REPORTS_SCHEMA = StructType([
-    StructField("report_id", StringType()),
-    StructField("report_date", DateType()),
-    StructField("country", StringType()),
-    StructField("patient_sex", StringType()),
-    StructField("patient_age_raw", StringType()),
-    StructField("patient_age_unit", StringType()),
-    StructField("patient_age_years", DoubleType()),
-    StructField("report_version", IntegerType()),
-])
+@pytest.fixture
+def reports(spark_session):
+    from pyspark.sql.types import (
+        BooleanType,
+        DateType,
+        DoubleType,
+        StringType,
+        StructField,
+        StructType,
+    )
 
-DRUGS_SCHEMA = StructType([
-    StructField("report_id", StringType()),
-    StructField("drug_name", StringType()),
-    StructField("drug_characterization", IntegerType()),
-])
-
-REACTIONS_SCHEMA = StructType([
-    StructField("report_id", StringType()),
-    StructField("adverse_reaction", StringType()),
-])
-
-D_JAN = datetime.date(2024, 1, 15)
-D_JAN2 = datetime.date(2024, 1, 20)
-D_FEB = datetime.date(2024, 2, 1)
-
-
-def _tables(spark):
-    reports = spark.createDataFrame(
-        [("R1", D_JAN, "US", "MALE", "30", "801", 30.0, 1),
-         ("R2", D_FEB, "UNKNOWN", "FEMALE", None, None, None, 0),
-         ("R3", None, "CA", "MALE", "50", "801", 50.0, 0),  # unparseable date
-         ("R4", D_JAN2, "US", "FEMALE", "60", "801", 60.0, 0)],
-        REPORTS_SCHEMA)
-    drugs = spark.createDataFrame(
-        [("R1", "DRUG A", 1), ("R1", "DRUG B", 1),
-         ("R2", "DRUG A", 1),
-         ("R3", "DRUG C", 1),
-         ("R4", "DRUG A", 1)],
-        DRUGS_SCHEMA)
-    reactions = spark.createDataFrame(
-        [("R1", "HEADACHE"), ("R1", "NAUSEA"), ("R1", "RASH"),
-         ("R2", "HEADACHE"),
-         ("R3", "RASH")],
-        REACTIONS_SCHEMA)
-    return reports, drugs, reactions
+    return spark_session.createDataFrame(
+        [
+            # R1: US, January, serious + death, age 30
+            ("R1", datetime.date(2024, 1, 15), "US", "Male", "18-29",
+             True, True, 30.0),
+            # R2: US, February, serious, no age
+            ("R2", datetime.date(2024, 2, 1), "US", "Female", "Not reported",
+             True, False, None),
+            # R3: no reporter country, January, not serious
+            ("R3", datetime.date(2024, 1, 20), None, "Unknown", "75+",
+             False, None, None),
+            # R4: blank country, January, not serious
+            ("R4", datetime.date(2024, 1, 25), "  ", "Not reported", "45-59",
+             False, False, 50.0),
+        ],
+        StructType([
+            StructField("report_id", StringType()),
+            StructField("received_date", DateType()),
+            StructField("reporter_country", StringType()),
+            StructField("patient_sex", StringType()),
+            StructField("age_group", StringType()),
+            StructField("is_serious", BooleanType()),
+            StructField("seriousness_death", BooleanType()),
+            StructField("patient_age_years", DoubleType()),
+        ]),
+    )
 
 
-def test_reports_by_country_counts_unique_reports(gold, spark_session):
-    reports, _, _ = _tables(spark_session)
+@pytest.fixture
+def drugs(spark_session):
+    from pyspark.sql.types import StringType, StructField, StructType
+
+    return spark_session.createDataFrame(
+        [
+            ("R1", "DRUG A", "Suspect"),
+            ("R1", "DRUG A", "Concomitant"),   # second mention in same report
+            ("R2", "DRUG A", "Suspect"),
+            ("R3", "DRUG B", "Concomitant"),
+            ("R4", "DRUG C", "Interacting"),
+        ],
+        StructType([
+            StructField("report_id", StringType()),
+            StructField("drug_name", StringType()),
+            StructField("drug_role", StringType()),
+        ]),
+    )
+
+
+@pytest.fixture
+def reactions(spark_session):
+    from pyspark.sql.types import StringType, StructField, StructType
+
+    return spark_session.createDataFrame(
+        [
+            ("R1", "NAUSEA"),
+            ("R1", "NAUSEA"),   # duplicate reaction term within one report
+            ("R1", "RASH"),
+            ("R2", "NAUSEA"),
+            ("R3", "RASH"),
+        ],
+        StructType([
+            StructField("report_id", StringType()),
+            StructField("reaction_name", StringType()),
+        ]),
+    )
+
+
+def test_reports_summary_groups_by_year_country_sex_age(gold, reports):
+    rows = gold["build_reports_summary"](reports).collect()
+    by_key = {
+        (r["report_year"], r["reporter_country"], r["patient_sex"], r["age_group"]): r
+        for r in rows
+    }
+    # NULL and blank countries both collapse to "Unknown"
+    assert len(rows) == 4
+    us_male = by_key[(2024, "US", "Male", "18-29")]
+    assert us_male["report_count"] == 1
+    assert us_male["serious_report_count"] == 1
+    assert us_male["death_report_count"] == 1
+    unknown_75 = by_key[(2024, "Unknown", "Unknown", "75+")]
+    assert unknown_75["serious_report_count"] == 0
+    assert unknown_75["death_report_count"] is None
+
+
+def test_reports_by_country_excludes_missing_country(gold, reports):
     rows = gold["build_reports_by_country"](reports).collect()
-    by_country = {r["country"]: r["report_count"] for r in rows}
-    assert by_country == {"US": 2, "UNKNOWN": 1, "CA": 1}
-    # ordered by report_count descending
-    counts = [r["report_count"] for r in rows]
-    assert counts == sorted(counts, reverse=True)
+    countries = {r["reporter_country"]: r for r in rows}
+    # only the two US reports survive; NULL and "  " are dropped
+    assert set(countries) == {"US"}
+    us = countries["US"]
+    assert us["report_count"] == 2
+    assert us["serious_report_count"] == 2
+    assert us["serious_report_percentage"] == pytest.approx(100.0)
 
 
-def test_top_drugs_no_fanout_double_count(gold, spark_session):
-    reports, drugs, _ = _tables(spark_session)
-    rows = gold["build_top_drugs"](drugs, reports).collect()
+def test_top_drugs_counts_reports_not_mentions(gold, drugs):
+    rows = gold["build_top_drugs"](drugs).collect()
     by_drug = {r["drug_name"]: r for r in rows}
-    # R1 has 2 drugs and 3 reactions, but each drug is counted once per report.
-    # DRUG A appears in R1, R2, R4 -> 3 unique reports, not 3 x reactions.
-    assert by_drug["DRUG A"]["report_count"] == 3
-    # avg age ignores nulls: (30 + 60) / 2
-    assert by_drug["DRUG A"]["avg_patient_age_years"] == 45.0
-    assert by_drug["DRUG B"]["report_count"] == 1
-    assert by_drug["DRUG C"]["report_count"] == 1
+    # DRUG A appears twice in R1 and once in R2: 3 mentions, 2 reports
+    assert by_drug["DRUG A"]["drug_mentions"] == 3
+    assert by_drug["DRUG A"]["report_count"] == 2
+    # role breakdowns
+    assert by_drug["DRUG A"]["suspect_count"] == 2
+    assert by_drug["DRUG A"]["concomitant_count"] == 1
+    assert by_drug["DRUG A"]["interacting_count"] == 0
+    assert by_drug["DRUG C"]["interacting_count"] == 1
+    # ties share the same dense rank
+    assert by_drug["DRUG B"]["drug_rank"] == by_drug["DRUG C"]["drug_rank"]
 
 
-def test_top_drugs_excludes_non_suspect_roles(gold, spark_session):
-    reports, drugs, _ = _tables(spark_session)
-    # DRUG Y is concomitant (role 2); DRUG X is interacting (role 3).
-    extra = spark_session.createDataFrame(
-        [("R2", "DRUG Y", 2), ("R4", "DRUG X", 3)],
-        DRUGS_SCHEMA,
-    )
-    rows = gold["build_top_drugs"](drugs.unionByName(extra), reports).collect()
-    names = {row["drug_name"] for row in rows}
-    assert "DRUG Y" not in names
-    assert "DRUG X" not in names
-    assert "DRUG A" in names
+def test_top_reactions_counts_reports_not_mentions(gold, reactions):
+    rows = gold["build_top_reactions"](reactions).collect()
+    by_reaction = {r["reaction_name"]: r for r in rows}
+    # NAUSEA: 3 mentions (2 in R1, 1 in R2) but 2 distinct reports
+    assert by_reaction["NAUSEA"]["reaction_mentions"] == 3
+    assert by_reaction["NAUSEA"]["report_count"] == 2
+    assert by_reaction["RASH"]["report_count"] == 2
+    assert by_reaction["NAUSEA"]["reaction_rank"] == 1
 
 
-def test_reactions_over_time_counts_unique_reports_per_month(gold, spark_session):
-    reports, _, reactions = _tables(spark_session)
-    rows = gold["build_reactions_over_time"](reactions, reports).collect()
-    by_month = {}
-    for r in rows:
-        by_month.setdefault(r["report_month"], {})[r["adverse_reaction"]] = r["report_count"]
-    # R1 (January) has 3 reactions: each counted once for that month
-    assert by_month["2024-01"] == {"HEADACHE": 1, "NAUSEA": 1, "RASH": 1}
-    assert by_month["2024-02"] == {"HEADACHE": 1}
-    # R3's date could not be parsed: no null-month row is produced
-    assert set(by_month) == {"2024-01", "2024-02"}
-
-
-def test_null_month_rows_excluded_and_logged(gold, spark_session, caplog):
-    reports, _, reactions = _tables(spark_session)
-    with caplog.at_level("WARNING"):
-        gold["build_reactions_over_time"](reactions, reports).collect()
-    assert "null report_month" in caplog.text
-    assert "Excluded 1" in caplog.text  # R3's single reaction row
-
-
-def test_reactions_over_time_orders_month_desc(gold, spark_session):
-    reports, _, reactions = _tables(spark_session)
-    rows = gold["build_reactions_over_time"](reactions, reports).collect()
-    first = rows[0]
-    assert (first["report_month"], first["adverse_reaction"]) == ("2024-02", "HEADACHE")
-
-
-def test_validate_gold_outputs_allows_unknown_average_age(gold, spark_session):
-    reports, drugs, reactions = _tables(spark_session)
-    country = gold["build_reports_by_country"](reports)
-    top_drugs = gold["build_top_drugs"](drugs, reports)
-    trends = gold["build_reactions_over_time"](reactions, reports)
-
-    metrics = gold["validate_gold_outputs"](country, top_drugs, trends)
-    assert metrics["fda_top_drugs"]["null_key_rows"] == 0
-    assert metrics["fda_top_drugs"]["duplicate_grains"] == 0
-
-
-def test_validate_gold_outputs_rejects_duplicate_grain(gold, spark_session):
-    duplicate_country = spark_session.createDataFrame(
-        [("US", 1), ("US", 2)],
-        ["country", "report_count"],
-    )
-    empty_drugs = spark_session.createDataFrame(
-        [],
-        "drug_name STRING, report_count LONG, avg_patient_age_years DOUBLE",
-    )
-    empty_reactions = spark_session.createDataFrame(
-        [],
-        "report_month STRING, adverse_reaction STRING, report_count LONG",
-    )
-
-    with pytest.raises(RuntimeError, match="GOLD DATA QUALITY GATE FAILED"):
-        gold["validate_gold_outputs"](
-            duplicate_country, empty_drugs, empty_reactions
-        )
+def test_drug_reaction_pairs_use_distinct_report_grain(gold, drugs, reactions):
+    rows = gold["build_drug_reaction_pairs"](drugs, reactions).collect()
+    pairs = {(r["drug_name"], r["reaction_name"]): r["report_count"] for r in rows}
+    # R1 lists DRUG A (twice) and NAUSEA (twice): the pair counts once
+    assert pairs[("DRUG A", "NAUSEA")] == 2   # R1 + R2
+    assert pairs[("DRUG A", "RASH")] == 1     # R1
+    assert pairs[("DRUG B", "RASH")] == 1     # R3
+    # R4 lists DRUG C but no reactions: no pair for it
+    assert ("DRUG C", "NAUSEA") not in pairs

@@ -1,0 +1,1390 @@
+{
+  "datasets": [
+    {
+      "name": "kpi_totals",
+      "displayName": "KPI Totals",
+      "queryLines": [
+        "SELECT\n",
+        "(SELECT SUM(report_count) FROM workspace.gold.gold_seriousness_trends) AS total_reports,\n",
+        "(SELECT SUM(serious_report_count) FROM workspace.gold.gold_seriousness_trends) AS serious_reports,\n",
+        "(SELECT SUM(death_report_count) FROM workspace.gold.gold_seriousness_trends) AS death_reports,\n",
+        "(SELECT SUM(serious_report_count) * 1.0 / SUM(report_count) FROM workspace.gold.gold_seriousness_trends) AS serious_share,\n",
+        "(SELECT COUNT(*) FROM workspace.gold.gold_top_drugs_v2) AS distinct_drugs,\n",
+        "(SELECT COUNT(*) FROM workspace.gold.gold_top_reactions_v2) AS distinct_reactions,\n",
+        "(SELECT COUNT(*) FROM workspace.gold.gold_reports_by_country) AS country_count"
+      ]
+    },
+    {
+      "name": "trends",
+      "displayName": "Seriousness Trends",
+      "queryLines": [
+        "SELECT CAST(report_year AS STRING) AS report_year, report_count, serious_report_count, death_report_count, serious_report_pct, death_report_pct FROM workspace.gold.gold_seriousness_trends ORDER BY report_year"
+      ]
+    },
+    {
+      "name": "top_countries",
+      "displayName": "Top Countries",
+      "queryLines": [
+        "SELECT reporter_country, report_count, serious_report_count, serious_report_percentage FROM workspace.gold.gold_reports_by_country ORDER BY report_count DESC LIMIT 15"
+      ]
+    },
+    {
+      "name": "serious_pct_countries",
+      "displayName": "Serious Share by Country",
+      "queryLines": [
+        "SELECT reporter_country, serious_report_percentage FROM workspace.gold.gold_reports_by_country WHERE report_count >= 1000 ORDER BY serious_report_percentage DESC LIMIT 15"
+      ]
+    },
+    {
+      "name": "top_drugs",
+      "displayName": "Top Drugs",
+      "queryLines": [
+        "SELECT drug_name, report_count, drug_mentions, suspect_count, concomitant_count, interacting_count FROM workspace.gold.gold_top_drugs_v2 ORDER BY report_count DESC LIMIT 10"
+      ]
+    },
+    {
+      "name": "top_reactions",
+      "displayName": "Top Reactions",
+      "queryLines": [
+        "SELECT reaction_name, report_count, reaction_mentions FROM workspace.gold.gold_top_reactions_v2 ORDER BY report_count DESC LIMIT 10"
+      ]
+    },
+    {
+      "name": "drug_reaction_pairs",
+      "displayName": "Drug-Reaction Pairs",
+      "queryLines": [
+        "SELECT drug_name, reaction_name, report_count FROM workspace.gold.gold_drug_reaction_v2 ORDER BY report_count DESC LIMIT 15"
+      ]
+    },
+    {
+      "name": "demographics",
+      "displayName": "Demographics",
+      "queryLines": [
+        "SELECT age_group, patient_sex, report_count, serious_report_count FROM workspace.gold.gold_demographic_analysis ORDER BY age_group, patient_sex"
+      ]
+    },
+    {
+      "name": "age_serious_share",
+      "displayName": "Serious Share by Age Group",
+      "queryLines": [
+        "SELECT age_group, SUM(serious_report_count) * 100.0 / SUM(report_count) AS serious_share_pct FROM workspace.gold.gold_demographic_analysis GROUP BY age_group ORDER BY age_group"
+      ]
+    },
+    {
+      "name": "dq_metrics",
+      "displayName": "Data Quality Metrics",
+      "queryLines": [
+        "SELECT quality_dimension, category, report_count, pct_of_total_reports FROM workspace.gold.gold_data_quality_metrics ORDER BY quality_dimension, report_count DESC"
+      ]
+    },
+    {
+      "name": "countries_all",
+      "displayName": "All Countries",
+      "queryLines": [
+        "SELECT reporter_country FROM workspace.gold.gold_reports_by_country ORDER BY report_count DESC"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "overview",
+      "displayName": "OpenFDA Adverse Event Intelligence",
+      "layout": [
+        {
+          "widget": {
+            "name": "year_filter",
+            "queries": [
+              {
+                "name": "filter_domain",
+                "query": {
+                  "datasetName": "trends",
+                  "fields": [
+                    {
+                      "name": "report_year",
+                      "expression": "`report_year`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Report Year",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "report_year",
+                    "queryName": "filter_domain",
+                    "displayName": "Report Year"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "country_filter",
+            "queries": [
+              {
+                "name": "filter_domain",
+                "query": {
+                  "datasetName": "countries_all",
+                  "fields": [
+                    {
+                      "name": "reporter_country",
+                      "expression": "`reporter_country`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Reporter Country",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "reporter_country",
+                    "queryName": "filter_domain",
+                    "displayName": "Reporter Country"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "age_group_filter",
+            "queries": [
+              {
+                "name": "filter_domain",
+                "query": {
+                  "datasetName": "demographics",
+                  "fields": [
+                    {
+                      "name": "age_group",
+                      "expression": "`age_group`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Age Group",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "age_group",
+                    "queryName": "filter_domain",
+                    "displayName": "Age Group"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "sex_filter",
+            "queries": [
+              {
+                "name": "filter_domain",
+                "query": {
+                  "datasetName": "demographics",
+                  "fields": [
+                    {
+                      "name": "patient_sex",
+                      "expression": "`patient_sex`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "filter-multi-select",
+              "frame": {
+                "title": "Patient Sex",
+                "showTitle": true
+              },
+              "encodings": {
+                "fields": [
+                  {
+                    "fieldName": "patient_sex",
+                    "queryName": "filter_domain",
+                    "displayName": "Patient Sex"
+                  }
+                ]
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 0,
+            "width": 3,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_total_reports",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "kpi_totals",
+                  "fields": [
+                    {
+                      "name": "total_reports",
+                      "expression": "SUM(`total_reports`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Total Reports",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "total_reports",
+                  "displayName": "Total Reports",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_serious_reports",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "kpi_totals",
+                  "fields": [
+                    {
+                      "name": "serious_reports",
+                      "expression": "SUM(`serious_reports`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Serious Reports",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "serious_reports",
+                  "displayName": "Serious Reports",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 2,
+            "y": 2,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_serious_share",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "kpi_totals",
+                  "fields": [
+                    {
+                      "name": "serious_share",
+                      "expression": "AVG(`serious_share`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Serious Share",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "serious_share",
+                  "displayName": "Serious Share",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 2,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_death_reports",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "kpi_totals",
+                  "fields": [
+                    {
+                      "name": "death_reports",
+                      "expression": "SUM(`death_reports`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Death-Related Reports",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "death_reports",
+                  "displayName": "Death-Related Reports",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_distinct_drugs",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "kpi_totals",
+                  "fields": [
+                    {
+                      "name": "distinct_drugs",
+                      "expression": "SUM(`distinct_drugs`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Distinct Drugs",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "distinct_drugs",
+                  "displayName": "Distinct Drugs",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 2,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "counter_reporter_countries",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "kpi_totals",
+                  "fields": [
+                    {
+                      "name": "country_count",
+                      "expression": "SUM(`country_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "frame": {
+                "title": "Reporter Countries",
+                "showTitle": true
+              },
+              "encodings": {
+                "value": {
+                  "fieldName": "country_count",
+                  "displayName": "Reporter Countries",
+                  "format": {
+                    "type": "number-plain",
+                    "abbreviation": "none",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 0
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 10,
+            "y": 2,
+            "width": 2,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "line_reports_by_year",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "trends",
+                  "fields": [
+                    {
+                      "name": "report_year",
+                      "expression": "`report_year`"
+                    },
+                    {
+                      "name": "reports",
+                      "expression": "SUM(`report_count`)"
+                    },
+                    {
+                      "name": "serious",
+                      "expression": "SUM(`serious_report_count`)"
+                    },
+                    {
+                      "name": "deaths",
+                      "expression": "SUM(`death_report_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "frame": {
+                "title": "Report Volume by Year (1986-2012)",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "report_year",
+                  "displayName": "Year",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "natural-order"
+                    }
+                  }
+                },
+                "y": {
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "fields": [
+                    {
+                      "fieldName": "reports",
+                      "displayName": "Total reports"
+                    },
+                    {
+                      "fieldName": "serious",
+                      "displayName": "Serious reports"
+                    },
+                    {
+                      "fieldName": "deaths",
+                      "displayName": "Death-related reports"
+                    }
+                  ]
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 4,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "line_share_by_year",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "trends",
+                  "fields": [
+                    {
+                      "name": "report_year",
+                      "expression": "`report_year`"
+                    },
+                    {
+                      "name": "serious_share",
+                      "expression": "AVG(`serious_report_pct`)"
+                    },
+                    {
+                      "name": "death_share",
+                      "expression": "AVG(`death_report_pct`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "frame": {
+                "title": "Serious & Death Share by Year (%)",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "report_year",
+                  "displayName": "Year",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "natural-order"
+                    }
+                  }
+                },
+                "y": {
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "fields": [
+                    {
+                      "fieldName": "serious_share",
+                      "displayName": "Serious share (%)"
+                    },
+                    {
+                      "fieldName": "death_share",
+                      "displayName": "Death share (%)"
+                    }
+                  ]
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 4,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "bar_top_countries",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "top_countries",
+                  "fields": [
+                    {
+                      "name": "reporter_country",
+                      "expression": "`reporter_country`"
+                    },
+                    {
+                      "name": "reports",
+                      "expression": "SUM(`report_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Top 15 Countries by Report Volume",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "reports",
+                  "displayName": "Reports",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "reporter_country",
+                  "displayName": "Country",
+                  "scale": {
+                    "type": "categorical",
+                    "categorySize": {
+                      "type": "number-of-categories",
+                      "number": 15
+                    },
+                    "sort": {
+                      "by": "measure-reversed",
+                      "measure": {
+                        "fieldName": "reports"
+                      }
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 10,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "bar_serious_share_by_country",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "serious_pct_countries",
+                  "fields": [
+                    {
+                      "name": "reporter_country",
+                      "expression": "`reporter_country`"
+                    },
+                    {
+                      "name": "serious_share_pct",
+                      "expression": "AVG(`serious_report_percentage`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Serious Share by Country (%, min 1,000 reports)",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "serious_share_pct",
+                  "displayName": "Serious share (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "reporter_country",
+                  "displayName": "Country",
+                  "scale": {
+                    "type": "categorical",
+                    "categorySize": {
+                      "type": "number-of-categories",
+                      "number": 15
+                    },
+                    "sort": {
+                      "by": "measure-reversed",
+                      "measure": {
+                        "fieldName": "serious_share_pct"
+                      }
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 10,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "bar_top_drugs",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "top_drugs",
+                  "fields": [
+                    {
+                      "name": "drug_name",
+                      "expression": "`drug_name`"
+                    },
+                    {
+                      "name": "reports",
+                      "expression": "SUM(`report_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Top 10 Drugs by Distinct Reports",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "reports",
+                  "displayName": "Reports",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "drug_name",
+                  "displayName": "Drug",
+                  "scale": {
+                    "type": "categorical",
+                    "categorySize": {
+                      "type": "number-of-categories",
+                      "number": 10
+                    },
+                    "sort": {
+                      "by": "measure-reversed",
+                      "measure": {
+                        "fieldName": "reports"
+                      }
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 16,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "bar_top_reactions",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "top_reactions",
+                  "fields": [
+                    {
+                      "name": "reaction_name",
+                      "expression": "`reaction_name`"
+                    },
+                    {
+                      "name": "reports",
+                      "expression": "SUM(`report_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Top 10 Reactions by Distinct Reports",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "reports",
+                  "displayName": "Reports",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                },
+                "y": {
+                  "fieldName": "reaction_name",
+                  "displayName": "Reaction",
+                  "scale": {
+                    "type": "categorical",
+                    "categorySize": {
+                      "type": "number-of-categories",
+                      "number": 10
+                    },
+                    "sort": {
+                      "by": "measure-reversed",
+                      "measure": {
+                        "fieldName": "reports"
+                      }
+                    }
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 16,
+            "width": 6,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "table_top_drugs_roles",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "top_drugs",
+                  "fields": [
+                    {
+                      "name": "drug_name",
+                      "expression": "`drug_name`"
+                    },
+                    {
+                      "name": "report_count",
+                      "expression": "`report_count`"
+                    },
+                    {
+                      "name": "drug_mentions",
+                      "expression": "`drug_mentions`"
+                    },
+                    {
+                      "name": "suspect_count",
+                      "expression": "`suspect_count`"
+                    },
+                    {
+                      "name": "concomitant_count",
+                      "expression": "`concomitant_count`"
+                    },
+                    {
+                      "name": "interacting_count",
+                      "expression": "`interacting_count`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Top 10 Drugs - Role Breakdown (reports vs mentions)",
+                "showTitle": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "drug_name",
+                    "displayName": "Drug"
+                  },
+                  {
+                    "fieldName": "report_count",
+                    "displayName": "Distinct Reports"
+                  },
+                  {
+                    "fieldName": "drug_mentions",
+                    "displayName": "Mentions"
+                  },
+                  {
+                    "fieldName": "suspect_count",
+                    "displayName": "Suspect"
+                  },
+                  {
+                    "fieldName": "concomitant_count",
+                    "displayName": "Concomitant"
+                  },
+                  {
+                    "fieldName": "interacting_count",
+                    "displayName": "Interacting"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 22,
+            "width": 6,
+            "height": 7
+          }
+        },
+        {
+          "widget": {
+            "name": "table_drug_reaction_pairs",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "drug_reaction_pairs",
+                  "fields": [
+                    {
+                      "name": "drug_name",
+                      "expression": "`drug_name`"
+                    },
+                    {
+                      "name": "reaction_name",
+                      "expression": "`reaction_name`"
+                    },
+                    {
+                      "name": "report_count",
+                      "expression": "`report_count`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Top 15 Drug-Reaction Co-occurrences (not causal)",
+                "showTitle": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "drug_name",
+                    "displayName": "Drug"
+                  },
+                  {
+                    "fieldName": "reaction_name",
+                    "displayName": "Reaction"
+                  },
+                  {
+                    "fieldName": "report_count",
+                    "displayName": "Distinct Reports"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 22,
+            "width": 6,
+            "height": 7
+          }
+        },
+        {
+          "widget": {
+            "name": "bar_reports_by_age",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "demographics",
+                  "fields": [
+                    {
+                      "name": "age_group",
+                      "expression": "`age_group`"
+                    },
+                    {
+                      "name": "reports",
+                      "expression": "SUM(`report_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Reports by Age Group",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "age_group",
+                  "displayName": "Age Group",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "natural-order"
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "reports",
+                  "displayName": "Reports",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 29,
+            "width": 4,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "bar_reports_by_sex",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "demographics",
+                  "fields": [
+                    {
+                      "name": "patient_sex",
+                      "expression": "`patient_sex`"
+                    },
+                    {
+                      "name": "reports",
+                      "expression": "SUM(`report_count`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Reports by Patient Sex",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "patient_sex",
+                  "displayName": "Sex",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "natural-order"
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "reports",
+                  "displayName": "Reports",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 4,
+            "y": 29,
+            "width": 4,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "bar_serious_share_by_age",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "age_serious_share",
+                  "fields": [
+                    {
+                      "name": "age_group",
+                      "expression": "`age_group`"
+                    },
+                    {
+                      "name": "serious_share_pct",
+                      "expression": "AVG(`serious_share_pct`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "frame": {
+                "title": "Serious Share by Age Group (%)",
+                "showTitle": true
+              },
+              "encodings": {
+                "x": {
+                  "fieldName": "age_group",
+                  "displayName": "Age Group",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "natural-order"
+                    }
+                  }
+                },
+                "y": {
+                  "fieldName": "serious_share_pct",
+                  "displayName": "Serious share (%)",
+                  "scale": {
+                    "type": "quantitative"
+                  }
+                }
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 29,
+            "width": 4,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "table_data_quality",
+            "queries": [
+              {
+                "name": "main",
+                "query": {
+                  "datasetName": "dq_metrics",
+                  "fields": [
+                    {
+                      "name": "quality_dimension",
+                      "expression": "`quality_dimension`"
+                    },
+                    {
+                      "name": "category",
+                      "expression": "`category`"
+                    },
+                    {
+                      "name": "report_count",
+                      "expression": "`report_count`"
+                    },
+                    {
+                      "name": "pct_of_total_reports",
+                      "expression": "`pct_of_total_reports`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "frame": {
+                "title": "Data Quality - Field Coverage Across 929,219 Reports",
+                "showTitle": true
+              },
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "quality_dimension",
+                    "displayName": "Dimension"
+                  },
+                  {
+                    "fieldName": "category",
+                    "displayName": "Category"
+                  },
+                  {
+                    "fieldName": "report_count",
+                    "displayName": "Reports"
+                  },
+                  {
+                    "fieldName": "pct_of_total_reports",
+                    "displayName": "% of All Reports"
+                  }
+                ]
+              },
+              "data": {
+                "queryName": "main"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 35,
+            "width": 12,
+            "height": 8
+          }
+        }
+      ],
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1"
+    }
+  ]
+}

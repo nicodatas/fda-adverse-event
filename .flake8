@@ -4,3 +4,8 @@ max-line-length = 120
 # W292: Databricks .py notebook exports may omit the trailing newline; ignored with E203 and W503.
 extend-ignore = E203, W503, W292
 exclude = .git, __pycache__, .databricks, .pytest_cache, .venv, build, dist
+# Databricks notebook sources: imports live inside notebook cells (E402),
+# the same import is intentionally repeated across cells (F811), and
+# spark / dbutils / display are injected notebook globals (F821).
+per-file-ignores =
+    notebooks/*.py: E402, F811, F821
