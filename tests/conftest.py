@@ -128,6 +128,7 @@ GOLD_FUNCTIONS = (
     "build_top_drugs",
     "build_top_reactions",
     "build_drug_reaction_pairs",
+    "validate_gold_grain",
 )
 
 

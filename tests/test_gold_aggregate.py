@@ -146,3 +146,47 @@ def test_drug_reaction_pairs_use_distinct_report_grain(gold, drugs, reactions):
     assert pairs[("DRUG B", "RASH")] == 1     # R3
     # R4 lists DRUG C but no reactions: no pair for it
     assert ("DRUG C", "NAUSEA") not in pairs
+
+
+def test_validate_gold_grain_accepts_clean_aggregate(gold, reports):
+    by_country = gold["build_reports_by_country"](reports)
+    metrics = gold["validate_gold_grain"](by_country, "gold_reports_by_country")
+    assert metrics["null_key_rows"] == 0
+    assert metrics["duplicate_grains"] == 0
+    assert metrics["invalid_report_counts"] == 0
+
+
+def test_validate_gold_grain_allows_unknown_average_age(gold, reports):
+    # groups with no usable ages keep a NULL average — a valid unknown
+    summary = gold["build_reports_summary"](reports)
+    metrics = gold["validate_gold_grain"](summary, "gold_reports_summary")
+    assert metrics["null_key_rows"] == 0
+    assert metrics["duplicate_grains"] == 0
+
+
+def test_validate_gold_grain_rejects_duplicate_grain(gold, spark_session):
+    from pyspark.sql.types import IntegerType, StringType, StructField, StructType
+
+    duplicate = spark_session.createDataFrame(
+        [("US", 1), ("US", 2)],
+        StructType([
+            StructField("reporter_country", StringType()),
+            StructField("report_count", IntegerType()),
+        ]),
+    )
+    with pytest.raises(RuntimeError, match="GOLD DATA QUALITY GATE FAILED"):
+        gold["validate_gold_grain"](duplicate, "gold_reports_by_country")
+
+
+def test_validate_gold_grain_rejects_null_keys(gold, spark_session):
+    from pyspark.sql.types import IntegerType, StringType, StructField, StructType
+
+    null_key = spark_session.createDataFrame(
+        [(None, 5)],
+        StructType([
+            StructField("reporter_country", StringType()),
+            StructField("report_count", IntegerType()),
+        ]),
+    )
+    with pytest.raises(RuntimeError, match="GOLD DATA QUALITY GATE FAILED"):
+        gold["validate_gold_grain"](null_key, "gold_reports_by_country")

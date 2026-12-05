@@ -180,7 +180,65 @@ def build_drug_reaction_pairs(drugs, reactions):
     )
 
 
+def validate_gold_grain(df, table_name):
+    """Fail before write if a Gold aggregate violates its declared grain.
+
+    Key columns must be non-null and unique as a combination. Measures such
+    as the average patient age may legitimately be NULL — those are valid
+    unknowns, not grain violations. `report_count` must be populated and at
+    least 1, except in the data-quality metrics table where a zero-size
+    category is itself a valid measurement.
+    """
+    grains = {
+        "gold_reports_summary": ["report_year", "reporter_country", "patient_sex", "age_group"],
+        "gold_reports_by_country": ["reporter_country"],
+        "gold_top_drugs": ["drug_name"],
+        "gold_top_reactions": ["reaction_name"],
+        "gold_drug_reaction": ["drug_name", "reaction_name"],
+        "gold_top_drugs_v2": ["drug_name"],
+        "gold_top_reactions_v2": ["reaction_name"],
+        "gold_drug_reaction_v2": ["drug_name", "reaction_name"],
+        "gold_seriousness_trends": ["report_year"],
+        "gold_demographic_analysis": ["age_group", "patient_sex"],
+        "gold_data_quality_metrics": ["quality_dimension", "category"],
+    }
+    if table_name not in grains:
+        raise ValueError(f"No declared grain for Gold table: {table_name}")
+    keys = grains[table_name]
+
+    null_key_condition = None
+    for key in keys:
+        condition = F.col(key).isNull()
+        null_key_condition = (
+            condition if null_key_condition is None else null_key_condition | condition
+        )
+    null_keys = df.filter(null_key_condition).count()
+    duplicate_grains = df.groupBy(*keys).count().filter(F.col("count") > 1).count()
+
+    metrics = {
+        "rows": df.count(),
+        "null_key_rows": null_keys,
+        "duplicate_grains": duplicate_grains,
+    }
+    if "report_count" in df.columns:
+        # A zero-size category is a valid measurement only in the DQ table.
+        minimum_count = 0 if table_name == "gold_data_quality_metrics" else 1
+        invalid_counts = df.filter(
+            F.col("report_count").isNull() | (F.col("report_count") < minimum_count)
+        ).count()
+        metrics["invalid_report_counts"] = invalid_counts
+        metrics["minimum_expected_count"] = minimum_count
+    if null_keys or duplicate_grains or metrics.get("invalid_report_counts"):
+        raise RuntimeError(
+            "GOLD DATA QUALITY GATE FAILED BEFORE WRITE: "
+            f"{table_name}: {metrics}"
+        )
+    print(f"Pre-write grain check passed: {table_name} ({metrics['rows']:,} rows)")
+    return metrics
+
+
 def save_gold(df, table_name):
+    validate_gold_grain(df, table_name)
     (
         df.write
         .format("delta")

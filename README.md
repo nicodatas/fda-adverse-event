@@ -72,6 +72,7 @@ The `_v2` tables were introduced after a Silver join defect silently dropped the
 
 ## Engineering Highlights
 
+- **Pre-write Gold gates.** Every Gold save first validates the aggregate's declared grain — non-null key columns, unique key combinations, and populated report counts — and aborts the write on a violation. Null average patient ages remain valid unknowns. The post-write reconciliation against Silver runs afterwards as a second safety net.
 - **Gold reconciliation.** Every Gold table is reconciled against Silver totals (report counts and dimension sums) after the writes; any mismatch raises before the tables are used downstream, so a partially written Gold layer cannot be consumed silently. Null average patient ages remain valid unknowns.
 - **Idempotent by design.** Silver is a deterministic full rebuild from the complete Bronze history (overwrite writes), so every run converges to the same state and can be safely replayed after a partial failure. Bronze preserves every ingestion run.
 - **Version-aware selection.** openFDA reports carry `safetyreportversion`; Silver keeps the highest version of each report via a deterministic window (version, transmission date, received date, ingestion lineage). Conflicting same-version payloads are never silently chosen — they are quarantined in `fda_report_conflicts` for audit.
