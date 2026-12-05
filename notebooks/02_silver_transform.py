@@ -1035,6 +1035,41 @@ print("Silver profiling completed.")
 # MAGIC
 # MAGIC `reporter_country` (origin of the report) and `occurcountry` (country where the event occurred) are different
 # MAGIC concepts; the latter is intentionally not used as a substitute.
+# MAGIC
+# MAGIC ## 09 — NULL Semantics (Root Causes)
+# MAGIC
+# MAGIC A row-by-row match-back against the winning Bronze payloads (join on `report_id` +
+# MAGIC `payload_hash`, the SHA-256 of `report_json`) confirms that every NULL in `fda_reports` is
+# MAGIC either absent in the source JSON or produced by an explicit documented rule. No NULL is
+# MAGIC caused by extraction, parsing, join, or conversion losses. Counts are from the
+# MAGIC 2026-12-05 rebuild (929,229 reports):
+# MAGIC
+# MAGIC - `report_version` — 928,320 NULLs (99.9%): `safetyreportversion` absent at source.
+# MAGIC   Legacy FAERS bulk records (received 1986-2012) do not carry it; non-numeric versions
+# MAGIC   among the winners: 0.
+# MAGIC - `reporter_country` — 309,009 NULLs (33.2%): `primarysource.reportercountry` absent in
+# MAGIC   legacy FDA-Public-Use records (382,187 of 1,002,897 raw Bronze rows lack the field).
+# MAGIC - `seriousness_death` — 833,474 NULLs (89.7%): legacy records populate only the general
+# MAGIC   `serious` flag; per-outcome fields are absent. `is_serious` itself has 0 NULLs.
+# MAGIC   The other per-outcome flags are NULL for the same reason: life-threatening 885,031,
+# MAGIC   hospitalization 656,226, disabling 893,259, congenital anomaly 924,745, other 609,115.
+# MAGIC - `patient_age_years` — 333,930 NULLs (35.9%): 333,894 not reported at source; 36 flagged
+# MAGIC   `age_is_invalid = true` (implausible value or unsupported unit) and excluded.
+# MAGIC - `patient_weight_kg` — 624,471 NULLs (67.2%): 624,399 not reported at source; 72 outside
+# MAGIC   the plausibility range [0, 650] kg and excluded (documented rule; no flag column —
+# MAGIC   candidate improvement).
+# MAGIC - `received_date` / `transmission_date` — 0 NULLs: present and valid in 100% of the corpus.
+# MAGIC - `patient_sex`, `age_group` — never NULL: absent sex maps to `Not reported` (62,913),
+# MAGIC   code 0 to `Unknown` (8,981); absent age maps to the `Not reported` age group.
+# MAGIC
+# MAGIC Child tables: `drug_name` and `reaction_name` have 0 blank/NULL values (hard quality
+# MAGIC gate) and 0 orphans. Optional attributes are NULL exactly when the source omits them:
+# MAGIC `drug_indication` (61.1%), `dosage_text` (70.4%), `administration_route` (5.8%).
+# MAGIC
+# MAGIC No value is defaulted or imputed: absent stays NULL or `Not reported`, and every
+# MAGIC exclusion is either flagged (`age_is_invalid`) or governed by an explicit plausibility
+# MAGIC rule, so Gold can always distinguish "not reported" from "unknown" and never hides
+# MAGIC source gaps.
 
 # COMMAND ----------
 
