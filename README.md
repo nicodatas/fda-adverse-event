@@ -77,7 +77,7 @@ The v1 drug and reaction tables were built while a Silver join defect silently d
 - **Data quality checks.** Raw report IDs and conflicting same-version payloads are validated before Silver writes. After the rebuild, the persisted tables are re-checked for null/duplicate report IDs, orphan drugs/reactions, and child-table coverage; a post-write failure blocks Gold but does not roll back Silver.
 - **Soft warnings.** Null dates, invalid sex/age values, and blank names are logged as warnings without blocking execution.
 - **Secret hygiene.** openFDA only accepts the API key as a URL query parameter, so `requests` exception messages embed it. Bronze redacts every logged or raised message and never re-raises the original exception (`raise ... from None`).
-- **Resilient ingestion.** HTTP 404 past the first page is treated as a clean end-of-pagination; only transient errors (429, 5xx, network) are retried; permanent 4xx fails fast. Without an API key the pipeline falls back to unauthenticated requests (500 records per page instead of 1,000).
+- **Resilient ingestion.** Transient HTTP responses (429/5xx) and network failures are retried by the requests adapter; other HTTP errors fail the run. The API ingestion targets a configured 100,000 records and fails if pagination ends before that target. An API key is optional; without one, openFDA applies its lower unauthenticated rate limit.
 - **Tested.** Pytest covers bronze pagination-URL key redaction, silver normalization helpers (FAERS date parsing, yes/no flags, duplicate-key detection), and gold aggregation semantics (distinct-report grain, per-role drug breakdowns, country filtering, co-occurrence pairs). CI runs lint and the local Spark/Delta test suite on every push.
 - **Governed tables.** Unity Catalog provides governance and lineage, with documented Gold tables.
 - **NULL-safe joins with regression guards.** `report_version` is NULL for ~99.9% of legacy bulk reports, so the payload match-back join in Silver uses NULL-safe equality (`<=>`) and aborts unless every report's winning payload is matched before child extraction. The original equi-join defect, its root cause, and the corrected `_v2` Gold tables are documented in the notebooks.
@@ -93,7 +93,7 @@ The v1 drug and reaction tables were built while a Silver join defect silently d
 ## Limitations
 
 - This is a batch portfolio project, not a production pharmacovigilance system.
-- The corpus covers the FAERS bulk extracts through 2012 plus a 100,000-report API sample; newer quarters require re-running ingestion. The scheduled job therefore does not provide ongoing incremental coverage yet.
+- The current published corpus reflects the FAERS bulk extracts through 2012 plus a 100,000-report openFDA API sample. Newer quarters are not automatically added; the scheduled job is paused by default and, if enabled, would rerun the configured batch ingestion rather than maintain an incremental watermark.
 - Silver reprocesses the full Bronze history on every run; incremental ingestion requires a compatible child-table synchronization strategy.
 - Silver validates raw input and the complete transformed batch before any write. Persisted-table checks run after the writes as a second safety net; a post-write failure blocks Gold but does not roll back committed tables — a replayed run converges to the same state.
 - The local Spark/Delta suite validates transformation helper and aggregation semantics, but it does not prove that the complete pipeline has run successfully in every Databricks workspace configuration.
@@ -118,11 +118,11 @@ A single-page executive overview reading only from the Gold layer (the corrected
 
 - Databricks workspace with Unity Catalog
 - Unity Catalog Volume: `workspace.default.fda_data`
-- *(Optional)* openFDA API key set as the `FDA_API_KEY` environment variable
+- *(Optional)* openFDA API key stored in the Databricks secret scope `fda-secrets`, key `openfda-api-key` (if absent, the notebook makes unauthenticated requests)
 
 **Option 1: Run manually.** Clone the repo into a Databricks Git folder and run the notebooks in order: Bronze → Silver → Gold.
 
-**Option 2: Deploy as a job.** The bundle defines a daily schedule (currently paused by default):
+**Option 2: Deploy as a job.** The bundle defines a daily schedule at 06:00 UTC, but it is intentionally **paused by default**. Deploying the bundle does not mean the schedule is running; enable it explicitly in Databricks only after verifying workspace, volume, secret, and cost settings:
 
 ```bash
 databricks bundle deploy
