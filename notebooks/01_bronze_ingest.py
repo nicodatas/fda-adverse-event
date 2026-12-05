@@ -413,14 +413,21 @@ def ingest_api_data():
         return checkpoint
 
     except Exception as error:
+        # requests error messages embed the request URL, which carries
+        # the API key as a query parameter — redact it before persisting
+        # or re-raising so no secret lands in checkpoints or logs.
+        message = str(error)
+        if API_KEY:
+            message = message.replace(API_KEY, "***REDACTED***")
+
         checkpoint.update({
             "status": "FAILED",
-            "error": str(error)
+            "error": message
         })
 
         save_json(CHECKPOINT_PATH, checkpoint)
         save_json(METADATA_PATH, checkpoint)
-        raise
+        raise RuntimeError(message) from None
 
 
 api_ingestion_result = ingest_api_data()
@@ -1057,9 +1064,31 @@ print(json.dumps(bulk_validation_result, indent=2))
 # 09. BRONZE DATA CONSOLIDATION
 
 from pyspark.sql import functions as F
+from urllib.parse import urlparse
+import os
 
 API_FILES_PATH = f"{API_RUN_PATH}/page_*.json"
-BULK_FILES_PATH = f"{BULK_RAW_PATH}/*/*.json"
+
+# Read only the partitions of the current selection. A broad wildcard
+# over BULK_RAW_PATH would also pick up directories left by earlier
+# runs whose selection differed, contaminating the rebuild.
+bulk_selection_rows = (
+    spark.read.format("delta")
+    .load(BULK_SELECTION_PATH)
+    .orderBy("selection_order")
+    .collect()
+)
+
+if not bulk_selection_rows:
+    raise ValueError("Bulk selection is empty.")
+
+BULK_FILES_PATH = []
+
+for row in bulk_selection_rows:
+    parsed = urlparse(row["file_url"])
+    filename = os.path.basename(parsed.path).removesuffix(".zip")
+    partition_key = f"{parsed.path.split('/')[-2]}__{filename}"
+    BULK_FILES_PATH.append(f"{BULK_RAW_PATH}/{partition_key}/*.json")
 
 
 def consolidate_source(file_path, source_name):

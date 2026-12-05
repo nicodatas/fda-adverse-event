@@ -542,7 +542,7 @@ print("GOLD VALIDATION: PASSED")
 # MAGIC
 # MAGIC - **Spontaneous reporting:** FAERS counts reflect reporting behaviour, not incidence. No table here supports
 # MAGIC   causal or comparative safety claims.
-# MAGIC - **Reporter country is missing for ~33% of reports** (309,018 of 929,219); those reports are labelled
+# MAGIC - **Reporter country is missing for ~33% of reports** (309,009 of 929,229); those reports are labelled
 # MAGIC   `Unknown` in `gold_reports_summary` and excluded from `gold_reports_by_country`. `reporter_country` (origin
 # MAGIC   of the report) is never substituted with `occurcountry` (country where the event occurred) — they are
 # MAGIC   different concepts.
@@ -550,6 +550,7 @@ print("GOLD VALIDATION: PASSED")
 # MAGIC   analyses keep missing groups visible instead of silently dropping them.
 # MAGIC - **Version selection:** one deterministic report version is kept per report ID; conflicting duplicates are
 # MAGIC   preserved in `workspace.silver.fda_report_conflicts` for audit.
-# MAGIC - **v1 vs v2 drug/reaction tables:** v1 aggregations were built from the defective pre-fix Silver child tables
-# MAGIC   (905 reports with drugs); `_v2` tables use the corrected, full-coverage extraction. Dashboards must read the
-# MAGIC   `_v2` tables.
+# MAGIC - **v1 vs v2 drug/reaction tables:** the `_v2` tables were introduced after a Silver join defect left the
+# MAGIC   pre-fix child tables covering only 905 reports. Both generations are now rebuilt from the corrected,
+# MAGIC   full-coverage Silver tables and reconcile identically; the `_v2` names remain the canonical ones for
+# MAGIC   dashboards.

@@ -5,7 +5,7 @@
 ![Delta Lake](https://img.shields.io/badge/Delta_Lake-00ADD8)
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 
-A batch data pipeline that ingests nearly one million drug adverse-event reports from the **openFDA API** and the **FAERS quarterly bulk extracts (1986–2012)**, transforms them through **Bronze → Silver → Gold** Delta tables on Databricks, and serves analytics through an AI/BI dashboard.
+A batch data pipeline that ingests nearly one million drug adverse-event reports from the **openFDA API** and the **FAERS quarterly bulk extracts**, transforms them through **Bronze → Silver → Gold** Delta tables on Databricks, and serves analytics through an AI/BI dashboard.
 
 **[Live dashboard (requires Databricks access)](https://dbc-a4bd6c77-a376.cloud.databricks.com/dashboardsv3/01f1e520a1fc1da0852d34f5efe8221b/published?o=7474648475439044)**
 
@@ -15,14 +15,16 @@ A batch data pipeline that ingests nearly one million drug adverse-event reports
 
 | Metric | Value |
 |---|---|
-| Safety reports in Silver | 929,219 |
-| Drug records in Silver | 3,258,544 |
-| Reaction records in Silver | 3,199,300 |
-| Distinct drug names (Gold v2) | 147,849 |
-| Distinct reactions (Gold v2) | 14,323 |
+| Safety reports in Silver | 929,229 |
+| Drug records in Silver | 3,248,183 |
+| Reaction records in Silver | 3,194,873 |
+| Distinct drug names (Gold v2) | 147,652 |
+| Distinct reactions (Gold v2) | 14,307 |
 | Reporter countries | 211 |
-| Serious / death-related reports | 632,092 / 95,860 |
+| Serious / death-related reports | 631,581 / 95,737 |
 | Period covered | 1986 – 2012 |
+
+> Counts reflect the latest full rebuild (2026-12-05); they shift slightly as openFDA republishes bulk extracts.
 
 > **Disclaimer:** FAERS data is based on voluntary reporting. Report counts do not establish causation or relative drug safety.
 
@@ -31,7 +33,7 @@ A batch data pipeline that ingests nearly one million drug adverse-event reports
 ```mermaid
 flowchart LR
     A1[openFDA API] -->|pagination + retries| B[(Bronze<br/>raw JSON)]
-    A2[FAERS quarterly<br/>bulk extracts] -->|streaming writes| B
+    A2[FAERS quarterly<br/>bulk extracts] -->|download + ZIP validation| B
     B -->|parse, version dedupe,<br/>quality gates, NULL-safe joins| C[(Silver<br/>normalized Delta tables)]
     C -->|aggregate + validate| D[(Gold<br/>analytics tables)]
     D --> E[AI/BI Dashboard]
@@ -39,7 +41,7 @@ flowchart LR
 
 | Layer | Notebook | Responsibility |
 |---|---|---|
-| **Bronze** | `01_bronze_ingest` | Fetches raw JSON from the openFDA API with pagination (HTTP 404 = clean end of results), transient-only retries (429/5xx) with exponential backoff, request timeouts, streaming writes, and API-key redaction in every logged or raised message. The bulk path streams the FAERS quarterly JSON extracts (1986–2012) from the `fda_data` volume into the same consolidated Bronze table. Each run is tagged with a unique `run_id` timestamp, so re-runs append rather than overwrite. |
+| **Bronze** | `01_bronze_ingest` | Fetches raw JSON from the openFDA API with link-header pagination, per-page checkpoints (an interrupted run restarts where it stopped), transient-only retries (429/5xx) with exponential backoff, and request timeouts; the stored pagination URL is stripped of the API key. The bulk path downloads the selected FAERS quarterly ZIP partitions from download.open.fda.gov with chunked streaming, verifies ZIP integrity, and extracts them into the `fda_data` volume. Consolidation reads only the current run's API pages and only the currently selected bulk partitions, then fully rebuilds the Bronze table; raw files accumulate per run under a unique `run_id`. |
 | **Silver** | `02_silver_transform` | Parses JSON into three normalized Delta tables with explicit grains, normalizes patient age from multiple NCIT unit codes, keeps the latest `safetyreportversion` of each report, matches the winning payload back with a **NULL-safe join** (`<=>`) guarded by a payload-coverage assertion, and enforces hard quality gates. Silver is rebuilt from the complete Bronze history on every run. |
 | **Gold** | `03_gold_aggregate` | Pre-aggregates reports, drugs, reactions, demographics, seriousness trends, drug–reaction co-occurrences, and data-quality metrics using `countDistinct(report_id)` to avoid inflated counts from join fan-out. A validation cell reconciles every Gold table against Silver and raises on any mismatch before the tables are used downstream. Tables include Unity Catalog comments and FAERS disclaimers. |
 
@@ -66,7 +68,7 @@ flowchart LR
 | `gold_demographic_analysis` | Counts and serious/death rates by age group × sex |
 | `gold_data_quality_metrics` | Missingness and coverage by quality dimension and category |
 
-The v1 drug and reaction tables were built while a Silver join defect silently dropped the drug and reaction records of 928,314 reports. The `_v2` tables apply the same semantics to the corrected, full-coverage extraction; the v1 tables are preserved for lineage.
+The `_v2` tables were introduced after a Silver join defect silently dropped the drug and reaction records of 928,314 reports. Since the fix, both generations are rebuilt from the corrected, full-coverage Silver tables and reconcile identically; the `_v2` names remain the canonical ones for dashboards.
 
 ## Engineering Highlights
 
@@ -75,9 +77,9 @@ The v1 drug and reaction tables were built while a Silver join defect silently d
 - **Version-aware selection.** openFDA reports carry `safetyreportversion`; Silver keeps the highest version of each report via a deterministic window (version, transmission date, received date, ingestion lineage). Conflicting same-version payloads are never silently chosen — they are quarantined in `fda_report_conflicts` for audit.
 - **Child-table rebuilds.** Drug and reaction child tables are extracted from every report's winning payload through a NULL-safe join (`<=>`) guarded by a payload-coverage assertion, then fully rewritten — so stale child rows for dropped drugs or reactions disappear on every rebuild.
 - **Data quality checks.** Raw report IDs and conflicting same-version payloads are validated before Silver writes. After the rebuild, the persisted tables are re-checked for null/duplicate report IDs, orphan drugs/reactions, and child-table coverage; a post-write failure blocks Gold but does not roll back Silver.
-- **Soft warnings.** Null dates, invalid sex/age values, and blank names are logged as warnings without blocking execution.
-- **Secret hygiene.** openFDA only accepts the API key as a URL query parameter, so `requests` exception messages embed it. Bronze redacts every logged or raised message and never re-raises the original exception (`raise ... from None`).
-- **Resilient ingestion.** Transient HTTP responses (429/5xx) and network failures are retried by the requests adapter; other HTTP errors fail the run. The API ingestion targets a configured 100,000 records and fails if pagination ends before that target. An API key is optional; without one, openFDA applies its lower unauthenticated rate limit.
+- **Soft warnings.** Missing dates, ages, and countries, and invalid age units, are counted and flagged (e.g. `age_is_invalid`) without blocking execution; blank drug/reaction names are dropped and counted.
+- **Secret hygiene.** The API key is read from the Databricks secret scope `fda-secrets` (`openfda-api-key`). openFDA only accepts it as a URL query parameter, so the pipeline strips the key from the pagination URL persisted to the checkpoint (`clean_url`) and redacts it from persisted or raised error messages.
+- **Resilient ingestion.** Transient HTTP responses (429/5xx) and network failures are retried by the requests adapter; other HTTP errors fail the run. The API ingestion targets a configured 100,000 records and fails if pagination ends before that target. Per-page checkpoints make an interrupted API run restartable. An API key is optional; without one, openFDA applies its lower unauthenticated rate limit.
 - **Tested.** Pytest covers bronze pagination-URL key redaction, silver normalization helpers (FAERS date parsing, yes/no flags, duplicate-key detection), and gold aggregation semantics (distinct-report grain, per-role drug breakdowns, country filtering, co-occurrence pairs). CI runs lint and the local Spark/Delta test suite on every push.
 - **Governed tables.** Unity Catalog provides governance and lineage, with documented Gold tables.
 - **NULL-safe joins with regression guards.** `report_version` is NULL for ~99.9% of legacy bulk reports, so the payload match-back join in Silver uses NULL-safe equality (`<=>`) and aborts unless every report's winning payload is matched before child extraction. The original equi-join defect, its root cause, and the corrected `_v2` Gold tables are documented in the notebooks.
@@ -93,7 +95,7 @@ The v1 drug and reaction tables were built while a Silver join defect silently d
 ## Limitations
 
 - This is a batch portfolio project, not a production pharmacovigilance system.
-- The current published corpus reflects the FAERS bulk extracts through 2012 plus a 100,000-report openFDA API sample. Newer quarters are not automatically added; the scheduled job is paused by default and, if enabled, would rerun the configured batch ingestion rather than maintain an incremental watermark.
+- The current published corpus combines the FAERS bulk partitions 2004Q1–2007Q3 with a 100,000-report openFDA API sample (report received dates span 1986–2012). Newer quarters are not automatically added; the scheduled job is paused by default and, if enabled, would rerun the configured batch ingestion rather than maintain an incremental watermark.
 - Silver reprocesses the full Bronze history on every run; incremental ingestion requires a compatible child-table synchronization strategy.
 - Silver validates raw input and the complete transformed batch before any write. Persisted-table checks run after the writes as a second safety net; a post-write failure blocks Gold but does not roll back committed tables — a replayed run converges to the same state.
 - The local Spark/Delta suite validates transformation helper and aggregation semantics, but it does not prove that the complete pipeline has run successfully in every Databricks workspace configuration.
@@ -101,16 +103,16 @@ The v1 drug and reaction tables were built while a Silver join defect silently d
 
 ## Dashboard
 
-A single-page executive overview reading only from the Gold layer (the corrected `_v2` drug/reaction tables, seriousness trends, demographics, and data-quality metrics), with global multi-select filters for report year, reporter country, age group, and patient sex:
+A single-page executive overview reading only from the Gold layer (the corrected `_v2` drug/reaction tables, seriousness trends, demographics, and data-quality metrics), with global multi-select filters for report year, reporter country, age group, and patient sex (figures below are from the 2026-12-05 rebuild):
 
-- **KPI counters:** total reports (929,219), serious reports (632,092), serious share (68.0%), death-related reports (95,860), distinct drugs (147,849), reporter countries (211)
+- **KPI counters:** total reports (929,229), serious reports (631,581), serious share (68.0%), death-related reports (95,737), distinct drugs (147,652), reporter countries (211)
 - **Report volume by year**, 1986 – 2012 (total, serious, and death-related lines) and **serious & death share by year** (percent lines)
-- **Top 15 countries by report volume** (UNITED STATES leads with 464,639) and **serious share by country** (≥1,000 reports; SPAIN leads at 98.7%)
-- **Top 10 drugs by distinct reports**, all roles (ASPIRIN leads with 40,471; VIOXX follows with 39,687) and a **role breakdown table** (distinct reports vs mentions, suspect/concomitant/interacting)
-- **Top 10 reactions by distinct reports** (NAUSEA leads with 50,556)
+- **Top 15 countries by report volume** (UNITED STATES leads with 465,174) and **serious share by country** (≥1,000 reports; SPAIN leads at 98.7%)
+- **Top 10 drugs by distinct reports**, all roles (ASPIRIN leads with 40,071; VIOXX follows with 39,675) and a **role breakdown table** (distinct reports vs mentions, suspect/concomitant/interacting)
+- **Top 10 reactions by distinct reports** (NAUSEA leads with 50,563)
 - **Reports by age group and patient sex**, plus **serious share by age group** (`Not reported` and `Unknown` stay visible)
-- **Top 15 drug–reaction co-occurrences** (VIOXX–MYOCARDIAL INFARCTION leads with 17,157 reports; co-occurrence, not causation)
-- **Data quality table** (field coverage across all 929,219 reports: reaction coverage 100%, suspect drug 100%, sex reported 92.28%, country reported 66.74%, age reported 64.07%)
+- **Top 15 drug–reaction co-occurrences** (VIOXX–MYOCARDIAL INFARCTION leads with 17,155 reports; co-occurrence, not causation)
+- **Data quality table** (field coverage across all 929,229 reports: reaction coverage 100%, suspect drug 100%, sex reported 92.26%, country reported 66.75%, age reported 64.06%)
 
 ## Getting Started
 
@@ -148,7 +150,7 @@ Tests extract the transformation functions from the notebook sources via AST (so
 | Processing | PySpark |
 | Governance | Unity Catalog |
 | Orchestration | Declarative Automation Bundles |
-| Source | openFDA API + FAERS quarterly bulk extracts (1986–2012) |
+| Source | openFDA API + FAERS quarterly bulk extracts (2004Q1–2007Q3 selected) |
 | Visualization | Databricks AI/BI (Lakeview) |
 
 ## Roadmap

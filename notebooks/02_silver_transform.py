@@ -394,9 +394,15 @@ print("Parsing and deduplication completed.")
 
 # COMMAND ----------
 
+# DBTITLE 1,Report-Level Normalization
 
 def fda_date(column):
-    return F.to_date(column, "yyyyMMdd")
+    # Guard the parse: under ANSI mode to_date raises on any non-date
+    # text (e.g. "not-a-date"); malformed values stay NULL instead.
+    return F.when(
+        column.rlike(r"^\d{8}$"),
+        F.to_date(column, "yyyyMMdd")
+    )
 
 
 def yes_no_flag(column):
@@ -1023,8 +1029,8 @@ print("Silver profiling completed.")
 # MAGIC the raw JSON of affected records to confirm the field is genuinely absent in the source rather than lost
 # MAGIC during parsing.
 # MAGIC
-# MAGIC **Findings:** 382,198 raw Bronze records lack the field; after deduplication and version selection, 309,018 of
-# MAGIC 929,219 Silver reports (≈33%) are labelled `Unknown` for reporter country. Reports without a country are
+# MAGIC **Findings:** 382,187 raw Bronze records lack the field; after deduplication and version selection, 309,009 of
+# MAGIC 929,229 Silver reports (≈33%) are labelled `Unknown` for reporter country. Reports without a country are
 # MAGIC retained in Silver and excluded only from country-dimension Gold aggregates.
 # MAGIC
 # MAGIC `reporter_country` (origin of the report) and `occurcountry` (country where the event occurred) are different
