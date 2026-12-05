@@ -68,10 +68,15 @@ from datetime import datetime, timezone
 
 API_URL = "https://api.fda.gov/drug/event.json"
 
-API_KEY = dbutils.secrets.get(
-    scope="fda-secrets",
-    key="openfda-api-key"
-)
+# API keys are optional; unauthenticated openFDA requests have a lower rate limit.
+# A missing secret must not prevent the documented no-key fallback.
+try:
+    API_KEY = dbutils.secrets.get(
+        scope="fda-secrets",
+        key="openfda-api-key"
+    )
+except Exception:
+    API_KEY = None
 
 API_TARGET_RECORDS = 100_000
 API_PAGE_SIZE = 1_000
@@ -139,7 +144,6 @@ assert API_TARGET_RECORDS % API_PAGE_SIZE == 0, (
     "API target must be divisible by API page size."
 )
 assert BULK_TARGET_RECORDS > 0, "Bulk target must be positive."
-assert API_KEY, "OpenFDA API key was not retrieved."
 
 
 # ------------------------------------------------------------
