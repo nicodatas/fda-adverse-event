@@ -7,9 +7,9 @@
 
 A batch data pipeline that ingests nearly one million drug adverse-event reports from the **openFDA API** and the **FAERS quarterly bulk extracts**, transforms them through **Bronze → Silver → Gold** Delta tables on Databricks, and serves analytics through an AI/BI dashboard.
 
-**[Live dashboard (requires Databricks access)](https://dbc-a4bd6c77-a376.cloud.databricks.com/dashboardsv3/01f1e520a1fc1da0852d34f5efe8221b/published?o=7474648475439044)**
+**[Published dashboard (Databricks access required)](https://dbc-a4bd6c77-a376.cloud.databricks.com/dashboardsv3/01f1e520a1fc1da0852d34f5efe8221b/published?o=7474648475439044)**
 
-> The live link requires an authenticated Databricks workspace.
+> The published view can lag the GitHub dashboard definition until the latest draft is republished. The screenshots below are a portfolio preview; the `.lvdash.json` file is the editable dashboard source.
 
 ## Overview
 
@@ -27,6 +27,24 @@ A batch data pipeline that ingests nearly one million drug adverse-event reports
 > Counts reflect the dashboard snapshot supplied on 2026-12-11; they can shift as openFDA republishes bulk extracts.
 
 > **Disclaimer:** FAERS data is based on voluntary reporting. Report counts do not establish causation or relative drug safety.
+
+## Dashboard preview
+
+![Dashboard overview](assets/dashboard-1-overview.png)
+
+<details>
+<summary>Drug and reaction analysis</summary>
+
+![Drug and reaction analysis](assets/dashboard-2-drugs-reactions.png)
+
+</details>
+
+<details>
+<summary>Data quality and pipeline health</summary>
+
+![Data quality and pipeline health](assets/dashboard-3-quality-pipeline.png)
+
+</details>
 
 ## Architecture
 
