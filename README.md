@@ -15,16 +15,16 @@ A batch data pipeline that ingests nearly one million drug adverse-event reports
 
 | Metric | Value |
 |---|---|
-| Safety reports in Silver | 929,229 |
-| Drug records in Silver | 3,248,183 |
-| Reaction records in Silver | 3,194,873 |
-| Distinct drug names (Gold v2) | 147,652 |
-| Distinct reactions (Gold v2) | 14,307 |
-| Reporter countries | 211 |
-| Serious / death-related reports | 631,581 / 95,737 |
+| Safety reports in Silver | 929,220 |
+| Drug records in Silver | 3,249,770 |
+| Reaction records in Silver | 3,195,792 |
+| Distinct drug names (Gold v2) | 147,693 |
+| Distinct reactions (Gold v2) | 14,284 |
+| Reporter countries | 210 |
+| Serious / death-related reports | 631,991 / 95,818 |
 | Period covered | 1986 – 2012 |
 
-> Counts reflect the latest full rebuild (2026-12-05); they shift slightly as openFDA republishes bulk extracts.
+> Counts reflect the dashboard snapshot supplied on 2026-12-11; they can shift as openFDA republishes bulk extracts.
 
 > **Disclaimer:** FAERS data is based on voluntary reporting. Report counts do not establish causation or relative drug safety.
 
@@ -104,16 +104,18 @@ The `_v2` tables were introduced after a Silver join defect silently dropped the
 
 ## Dashboard
 
-A single-page executive overview reading only from the Gold layer (the corrected `_v2` drug/reaction tables, seriousness trends, demographics, and data-quality metrics), with global multi-select filters for report year, reporter country, age group, and patient sex (figures below are from the 2026-12-05 rebuild):
+The supplied 2026-12-11 dashboard snapshot is a single-page executive overview over Gold tables. It includes filters for report year, reporter country, age group, and patient sex. Filter effects depend on the fields present in each visual's dataset: the KPI cards and the top-drug/reaction rankings are full-corpus figures, as are the role-breakdown, drug-reaction co-occurrence, and data-quality tables. The report-year trend and demographic visuals use their respective year, age, and sex dimensions.
 
-- **KPI counters:** total reports (929,229), serious reports (631,581), serious share (68.0%), death-related reports (95,737), distinct drugs (147,652), reporter countries (211)
-- **Report volume by year**, 1986 – 2012 (total, serious, and death-related lines) and **serious & death share by year** (percent lines)
-- **Top 15 countries by report volume** (UNITED STATES leads with 465,174) and **serious share by country** (≥1,000 reports; SPAIN leads at 98.7%)
-- **Top 10 drugs by distinct reports**, all roles (ASPIRIN leads with 40,071; VIOXX follows with 39,675) and a **role breakdown table** (distinct reports vs mentions, suspect/concomitant/interacting)
-- **Top 10 reactions by distinct reports** (NAUSEA leads with 50,563)
+- **KPI counters:** 929,220 total reports, 631,991 serious reports, 68.0% serious share, 95,818 death-related reports, 147,693 distinct drugs, and 210 reporter countries (full corpus)
+- **Report volume by year** (total, serious, and death-related lines) and **serious & death share by year** (percent lines); the supplied screenshot displays 2003–2012
+- **Top 15 countries by report volume** and a **United States vs other countries serious-share comparison**; the attached dashboard notes that country selection does not apply to the comparison
+- **Top 10 drugs by distinct reports**, all roles, with a **role breakdown table** (distinct reports vs mentions; suspect/concomitant/interacting)
+- **Top 10 reactions by distinct reports**
 - **Reports by age group and patient sex**, plus **serious share by age group** (`Not reported` and `Unknown` stay visible)
-- **Top 15 drug–reaction co-occurrences** (VIOXX–MYOCARDIAL INFARCTION leads with 17,155 reports; co-occurrence, not causation)
-- **Data quality table** (field coverage across all 929,229 reports: reaction coverage 100%, suspect drug 100%, sex reported 92.26%, country reported 66.75%, age reported 64.06%)
+- **Top 15 drug-reaction co-occurrences** (co-occurrence, not causation)
+- **Data quality table** (field coverage across all 929,220 reports) and **pipeline health** row counts by medallion layer
+
+The screenshot's displayed report-year trend starts in 2003 while the corpus period is 1986–2012. The tracked Lakeview definition currently describes a different country comparison and does not include the pipeline-health table, so confirm that it is the intended deployment artifact before publishing it.
 
 ## Getting Started
 
