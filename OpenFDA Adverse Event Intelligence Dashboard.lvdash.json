@@ -1005,18 +1005,24 @@
               {
                 "name": "main_query",
                 "query": {
-                  "datasetName": "top_drugs",
+                  "datasetName": "drugs_base",
                   "fields": [
                     {
-                      "name": "sum(report_count)",
-                      "expression": "SUM(`report_count`)"
+                      "name": "countdistinct(report_id)",
+                      "expression": "COUNT(DISTINCT `report_id`)"
                     },
                     {
                       "name": "drug_name",
                       "expression": "`drug_name`"
                     }
                   ],
-                  "disaggregated": false
+                  "disaggregated": false,
+                  "orders": [
+                    {
+                      "direction": "DESC",
+                      "expression": "COUNT(DISTINCT `report_id`)"
+                    }
+                  ]
                 }
               }
             ],
@@ -1029,14 +1035,14 @@
               "widgetType": "bar",
               "encodings": {
                 "x": {
-                  "fieldName": "sum(report_count)",
+                  "fieldName": "countdistinct(report_id)",
                   "format": {
+                    "type": "number-plain",
                     "abbreviation": "compact",
                     "decimalPlaces": {
-                      "places": 1,
-                      "type": "max"
-                    },
-                    "type": "number-plain"
+                      "type": "max",
+                      "places": 1
+                    }
                   },
                   "displayName": "Reports",
                   "scale": {
@@ -1048,20 +1054,15 @@
                   "displayName": "Drug",
                   "scale": {
                     "type": "categorical",
+                    "categorySize": {
+                      "type": "number-of-categories",
+                      "number": 10
+                    },
                     "sort": {
-                      "by": "custom-order",
-                      "orderedValues": [
-                        "ASPIRIN",
-                        "VIOXX",
-                        "BYETTA",
-                        "ENBREL",
-                        "LIPITOR",
-                        "METHOTREXATE",
-                        "CELEBREX",
-                        "PAXIL",
-                        "PREDNISONE",
-                        "HUMIRA"
-                      ]
+                      "by": "measure-reversed",
+                      "measure": {
+                        "fieldName": "countdistinct(report_id)"
+                      }
                     }
                   }
                 }
