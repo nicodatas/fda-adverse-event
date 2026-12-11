@@ -89,7 +89,7 @@
       "displayName": "Reactions Base (Silver)",
       "config": {
         "version": "1.1",
-        "source": "SELECT\n  rx.report_id,\n  rx.reaction_name,\n  CAST(YEAR(r.received_date) AS STRING) AS report_year,\n  r.reporter_country,\n  COALESCE(r.age_group, 'Not reported') AS age_group,\n  COALESCE(r.patient_sex, 'Not reported') AS patient_sex\nFROM workspace.silver.fda_report_reactions rx\nINNER JOIN workspace.silver.fda_reports r\n  ON rx.report_id = r.report_id",
+        "source": "SELECT\n  rx.report_id,\n  rx.reaction_name,\n  CAST(YEAR(r.received_date) AS STRING) AS report_year,\n  r.reporter_country,\n  COALESCE(r.age_group, 'Not reported') AS age_group,\n  CASE\n    WHEN r.patient_sex IS NULL THEN 'Not reported'\n    WHEN r.patient_sex = 'Female' THEN 'F'\n    WHEN r.patient_sex = 'Male' THEN 'M'\n    ELSE r.patient_sex\n  END AS patient_sex\nFROM workspace.silver.fda_report_reactions rx\nINNER JOIN workspace.silver.fda_reports r\n  ON rx.report_id = r.report_id",
         "dimensions": [
           {
             "expr": "source.*"
@@ -110,7 +110,7 @@
       "displayName": "Drugs Base (Silver)",
       "config": {
         "version": "1.1",
-        "source": "SELECT\n  d.report_id,\n  d.drug_name,\n  CAST(YEAR(r.received_date) AS STRING) AS report_year,\n  r.reporter_country,\n  COALESCE(r.age_group, 'Not reported') AS age_group,\n  COALESCE(r.patient_sex, 'Not reported') AS patient_sex\nFROM workspace.silver.fda_report_drugs d\nINNER JOIN workspace.silver.fda_reports r\n  ON d.report_id = r.report_id",
+        "source": "SELECT\n  d.report_id,\n  d.drug_name,\n  CAST(YEAR(r.received_date) AS STRING) AS report_year,\n  r.reporter_country,\n  COALESCE(r.age_group, 'Not reported') AS age_group,\n  CASE\n    WHEN r.patient_sex IS NULL THEN 'Not reported'\n    WHEN r.patient_sex = 'Female' THEN 'F'\n    WHEN r.patient_sex = 'Male' THEN 'M'\n    ELSE r.patient_sex\n  END AS patient_sex\nFROM workspace.silver.fda_report_drugs d\nINNER JOIN workspace.silver.fda_reports r\n  ON d.report_id = r.report_id",
         "dimensions": [
           {
             "expr": "source.*"
@@ -131,7 +131,7 @@
       "displayName": "Reports Base (Silver)",
       "config": {
         "version": "1.1",
-        "source": "SELECT\n  report_id,\n  CAST(YEAR(received_date) AS STRING) AS report_year,\n  reporter_country,\n  CASE\n    WHEN reporter_country = 'UNITED STATES' THEN 'United States'\n    WHEN reporter_country IS NULL THEN 'Not provided'\n    ELSE 'All other countries'\n  END AS country_group,\n  COALESCE(age_group, 'Not reported') AS age_group,\n  COALESCE(patient_sex, 'Not reported') AS patient_sex,\n  CAST(COALESCE(is_serious, FALSE) AS INT) AS serious_flag,\n  CAST(COALESCE(seriousness_death, FALSE) AS INT) AS death_flag\nFROM workspace.silver.fda_reports",
+        "source": "SELECT\n  report_id,\n  CAST(YEAR(received_date) AS STRING) AS report_year,\n  reporter_country,\n  CASE\n    WHEN reporter_country = 'UNITED STATES' THEN 'United States'\n    WHEN reporter_country IS NULL THEN 'Not provided'\n    ELSE 'All other countries'\n  END AS country_group,\n  COALESCE(age_group, 'Not reported') AS age_group,\n  CASE\n    WHEN patient_sex IS NULL THEN 'Not reported'\n    WHEN patient_sex = 'Female' THEN 'F'\n    WHEN patient_sex = 'Male' THEN 'M'\n    ELSE patient_sex\n  END AS patient_sex,\n  CAST(COALESCE(is_serious, FALSE) AS INT) AS serious_flag,\n  CAST(COALESCE(seriousness_death, FALSE) AS INT) AS death_flag\nFROM workspace.silver.fda_reports",
         "dimensions": [
           {
             "expr": "source.*"
@@ -179,13 +179,68 @@
             "name": "year_filter",
             "queries": [
               {
-                "name": "filter_domain",
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cc8acc9577134d6e62d_report_year",
                 "query": {
                   "datasetName": "trends",
                   "fields": [
                     {
                       "name": "report_year",
                       "expression": "`report_year`"
+                    },
+                    {
+                      "name": "report_year_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd3bcae02b1fd1e68f5_report_year",
+                "query": {
+                  "datasetName": "reports_base",
+                  "fields": [
+                    {
+                      "name": "report_year",
+                      "expression": "`report_year`"
+                    },
+                    {
+                      "name": "report_year_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd29fef5a72314c50b4_report_year",
+                "query": {
+                  "datasetName": "drugs_base",
+                  "fields": [
+                    {
+                      "name": "report_year",
+                      "expression": "`report_year`"
+                    },
+                    {
+                      "name": "report_year_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd189ebdccad0ce81b5_report_year",
+                "query": {
+                  "datasetName": "reactions_base",
+                  "fields": [
+                    {
+                      "name": "report_year",
+                      "expression": "`report_year`"
+                    },
+                    {
+                      "name": "report_year_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
                     }
                   ],
                   "disaggregated": false
@@ -194,17 +249,31 @@
             ],
             "spec": {
               "version": 2,
-              "widgetType": "filter-multi-select",
               "frame": {
-                "title": "Report Year",
-                "showTitle": true
+                "showTitle": true,
+                "title": {
+                  "value": "Report Year",
+                  "fields": []
+                }
               },
+              "widgetType": "filter-multi-select",
               "encodings": {
                 "fields": [
                   {
                     "fieldName": "report_year",
-                    "queryName": "filter_domain",
-                    "displayName": "Report Year"
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cc8acc9577134d6e62d_report_year"
+                  },
+                  {
+                    "fieldName": "report_year",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd3bcae02b1fd1e68f5_report_year"
+                  },
+                  {
+                    "fieldName": "report_year",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd29fef5a72314c50b4_report_year"
+                  },
+                  {
+                    "fieldName": "report_year",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd189ebdccad0ce81b5_report_year"
                   }
                 ]
               }
@@ -222,13 +291,68 @@
             "name": "country_filter",
             "queries": [
               {
-                "name": "filter_domain",
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd081042f71a5d2c452_reporter_country",
                 "query": {
                   "datasetName": "countries_all",
                   "fields": [
                     {
                       "name": "reporter_country",
                       "expression": "`reporter_country`"
+                    },
+                    {
+                      "name": "reporter_country_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd3bcae02b1fd1e68f5_reporter_country",
+                "query": {
+                  "datasetName": "reports_base",
+                  "fields": [
+                    {
+                      "name": "reporter_country",
+                      "expression": "`reporter_country`"
+                    },
+                    {
+                      "name": "reporter_country_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd29fef5a72314c50b4_reporter_country",
+                "query": {
+                  "datasetName": "drugs_base",
+                  "fields": [
+                    {
+                      "name": "reporter_country",
+                      "expression": "`reporter_country`"
+                    },
+                    {
+                      "name": "reporter_country_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd189ebdccad0ce81b5_reporter_country",
+                "query": {
+                  "datasetName": "reactions_base",
+                  "fields": [
+                    {
+                      "name": "reporter_country",
+                      "expression": "`reporter_country`"
+                    },
+                    {
+                      "name": "reporter_country_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
                     }
                   ],
                   "disaggregated": false
@@ -237,17 +361,31 @@
             ],
             "spec": {
               "version": 2,
-              "widgetType": "filter-multi-select",
               "frame": {
-                "title": "Reporter Country",
-                "showTitle": true
+                "showTitle": true,
+                "title": {
+                  "value": "Reporter Country",
+                  "fields": []
+                }
               },
+              "widgetType": "filter-multi-select",
               "encodings": {
                 "fields": [
                   {
                     "fieldName": "reporter_country",
-                    "queryName": "filter_domain",
-                    "displayName": "Reporter Country"
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd081042f71a5d2c452_reporter_country"
+                  },
+                  {
+                    "fieldName": "reporter_country",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd3bcae02b1fd1e68f5_reporter_country"
+                  },
+                  {
+                    "fieldName": "reporter_country",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd29fef5a72314c50b4_reporter_country"
+                  },
+                  {
+                    "fieldName": "reporter_country",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd189ebdccad0ce81b5_reporter_country"
                   }
                 ]
               }
@@ -265,13 +403,68 @@
             "name": "age_group_filter",
             "queries": [
               {
-                "name": "filter_domain",
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cce94b7a7e002b94693_age_group",
                 "query": {
                   "datasetName": "demographics",
                   "fields": [
                     {
                       "name": "age_group",
                       "expression": "`age_group`"
+                    },
+                    {
+                      "name": "age_group_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd3bcae02b1fd1e68f5_age_group",
+                "query": {
+                  "datasetName": "reports_base",
+                  "fields": [
+                    {
+                      "name": "age_group",
+                      "expression": "`age_group`"
+                    },
+                    {
+                      "name": "age_group_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd29fef5a72314c50b4_age_group",
+                "query": {
+                  "datasetName": "drugs_base",
+                  "fields": [
+                    {
+                      "name": "age_group",
+                      "expression": "`age_group`"
+                    },
+                    {
+                      "name": "age_group_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd189ebdccad0ce81b5_age_group",
+                "query": {
+                  "datasetName": "reactions_base",
+                  "fields": [
+                    {
+                      "name": "age_group",
+                      "expression": "`age_group`"
+                    },
+                    {
+                      "name": "age_group_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
                     }
                   ],
                   "disaggregated": false
@@ -280,17 +473,31 @@
             ],
             "spec": {
               "version": 2,
-              "widgetType": "filter-multi-select",
               "frame": {
-                "title": "Age Group",
-                "showTitle": true
+                "showTitle": true,
+                "title": {
+                  "value": "Age Group",
+                  "fields": []
+                }
               },
+              "widgetType": "filter-multi-select",
               "encodings": {
                 "fields": [
                   {
                     "fieldName": "age_group",
-                    "queryName": "filter_domain",
-                    "displayName": "Age Group"
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cce94b7a7e002b94693_age_group"
+                  },
+                  {
+                    "fieldName": "age_group",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd3bcae02b1fd1e68f5_age_group"
+                  },
+                  {
+                    "fieldName": "age_group",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd29fef5a72314c50b4_age_group"
+                  },
+                  {
+                    "fieldName": "age_group",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd189ebdccad0ce81b5_age_group"
                   }
                 ]
               }
@@ -308,13 +515,68 @@
             "name": "sex_filter",
             "queries": [
               {
-                "name": "filter_domain",
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cce94b7a7e002b94693_patient_sex",
                 "query": {
                   "datasetName": "demographics",
                   "fields": [
                     {
                       "name": "patient_sex",
                       "expression": "`patient_sex`"
+                    },
+                    {
+                      "name": "patient_sex_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd3bcae02b1fd1e68f5_patient_sex",
+                "query": {
+                  "datasetName": "reports_base",
+                  "fields": [
+                    {
+                      "name": "patient_sex",
+                      "expression": "`patient_sex`"
+                    },
+                    {
+                      "name": "patient_sex_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd29fef5a72314c50b4_patient_sex",
+                "query": {
+                  "datasetName": "drugs_base",
+                  "fields": [
+                    {
+                      "name": "patient_sex",
+                      "expression": "`patient_sex`"
+                    },
+                    {
+                      "name": "patient_sex_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              },
+              {
+                "name": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd189ebdccad0ce81b5_patient_sex",
+                "query": {
+                  "datasetName": "reactions_base",
+                  "fields": [
+                    {
+                      "name": "patient_sex",
+                      "expression": "`patient_sex`"
+                    },
+                    {
+                      "name": "patient_sex_associativity",
+                      "expression": "COUNT_IF(`associative_filter_predicate_group`)"
                     }
                   ],
                   "disaggregated": false
@@ -323,17 +585,31 @@
             ],
             "spec": {
               "version": 2,
-              "widgetType": "filter-multi-select",
               "frame": {
-                "title": "Patient Sex",
-                "showTitle": true
+                "showTitle": true,
+                "title": {
+                  "value": "Patient Sex",
+                  "fields": []
+                }
               },
+              "widgetType": "filter-multi-select",
               "encodings": {
                 "fields": [
                   {
                     "fieldName": "patient_sex",
-                    "queryName": "filter_domain",
-                    "displayName": "Patient Sex"
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cce94b7a7e002b94693_patient_sex"
+                  },
+                  {
+                    "fieldName": "patient_sex",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd3bcae02b1fd1e68f5_patient_sex"
+                  },
+                  {
+                    "fieldName": "patient_sex",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd29fef5a72314c50b4_patient_sex"
+                  },
+                  {
+                    "fieldName": "patient_sex",
+                    "queryName": "dashboards/01f1f575e55d133ab45661c85df552fa/datasets/01f1f58c31231cd189ebdccad0ce81b5_patient_sex"
                   }
                 ]
               }
@@ -988,6 +1264,14 @@
               },
               "data": {
                 "queryName": "main_query"
+              }
+            },
+            "filterSources": {
+              "mode": "EXCLUDE",
+              "page": {
+                "names": [
+                  "country_filter"
+                ]
               }
             }
           },
