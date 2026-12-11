@@ -104,18 +104,18 @@ The `_v2` tables were introduced after a Silver join defect silently dropped the
 
 ## Dashboard
 
-The supplied 2026-12-11 dashboard snapshot is a single-page executive overview over Gold tables. It includes filters for report year, reporter country, age group, and patient sex. Filter effects depend on the fields present in each visual's dataset: the KPI cards and the top-drug/reaction rankings are full-corpus figures, as are the role-breakdown, drug-reaction co-occurrence, and data-quality tables. The report-year trend and demographic visuals use their respective year, age, and sex dimensions.
+The 2026-12-11 dashboard snapshot is a single-page executive overview with report-year, reporter-country, age-group, and patient-sex filters. The dashboard uses Gold aggregates for summary visuals and Silver-backed report, drug, and reaction datasets for filter-aware counts and rankings.
 
-- **KPI counters:** 929,220 total reports, 631,991 serious reports, 68.0% serious share, 95,818 death-related reports, 147,693 distinct drugs, and 210 reporter countries (full corpus)
-- **Report volume by year** (total, serious, and death-related lines) and **serious & death share by year** (percent lines); the supplied screenshot displays 2003–2012
-- **Top 15 countries by report volume** and a **United States vs other countries serious-share comparison**; the attached dashboard notes that country selection does not apply to the comparison
-- **Top 10 drugs by distinct reports**, all roles, with a **role breakdown table** (distinct reports vs mentions; suspect/concomitant/interacting)
-- **Top 10 reactions by distinct reports**
-- **Reports by age group and patient sex**, plus **serious share by age group** (`Not reported` and `Unknown` stay visible)
-- **Top 15 drug-reaction co-occurrences** (co-occurrence, not causation)
-- **Data quality table** (field coverage across all 929,220 reports) and **pipeline health** row counts by medallion layer
+- **KPI counters:** total reports, serious reports, serious share, death-related reports, distinct drugs, and reporter countries respond to the available filters. The no-filter snapshot shows 929,220 reports, 631,991 serious reports, a 68.0% serious share, 95,818 death-related reports, 147,693 distinct drugs, and 210 reporter countries.
+- **Report volume and serious/death share by year**; the supplied dashboard displays 2003–2012, while the full corpus spans 1986–2012.
+- **Top 15 countries by report volume** and a **United States vs other countries serious-share comparison**. The country filter does not apply to the comparison; report-year, age-group, and patient-sex filters do.
+- **Top 10 drugs by distinct reports**, across suspect, concomitant, and interacting roles. The chart counts distinct reports per drug and recalculates the ranking after filters. Its no-filter counts reconcile with `gold_top_drugs_v2`.
+- **Top 10 reactions by distinct reports**, plus a **drug-role breakdown** table (distinct reports vs mentions; suspect/concomitant/interacting).
+- **Reports by age group and patient sex**, plus **serious share by age group** (`Not reported` and `Unknown` stay visible).
+- **Top 15 drug-reaction co-occurrences** (full corpus; co-occurrence does not imply causation).
+- **Data quality** (full-corpus field coverage) and **pipeline health** row counts by medallion layer.
 
-The screenshot's displayed report-year trend starts in 2003 while the corpus period is 1986–2012. The tracked Lakeview definition currently describes a different country comparison and does not include the pipeline-health table, so confirm that it is the intended deployment artifact before publishing it.
+The role-breakdown, drug-reaction co-occurrence, data-quality, and pipeline-health tables show full-corpus values. Other visuals respond only to filters supported by their dataset dimensions. FAERS reports are voluntary and do not establish causation or relative drug safety.
 
 ## Getting Started
 
