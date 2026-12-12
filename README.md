@@ -127,7 +127,7 @@ The `_v2` tables were introduced after a Silver join defect silently dropped the
 The 2026-12-11 dashboard snapshot is a single-page executive overview with report-year, reporter-country, age-group, and patient-sex filters. The dashboard uses Gold aggregates for summary visuals and Silver-backed report, drug, and reaction datasets for filter-aware counts and rankings.
 
 - **KPI counters:** total reports, serious reports, serious share, death-related reports, distinct drugs, and reporter countries respond to the available filters. The no-filter snapshot shows 929,220 reports, 631,991 serious reports, a 68.0% serious share, 95,818 death-related reports, 147,693 distinct drugs, and 210 reporter countries.
-- **Report volume and serious/death share by year**; the supplied dashboard displays 2003–2012, while the full corpus spans 1986–2012.
+- **Report volume and serious/death share by year**; the dashboard displays 2003–2012, while the full corpus spans 1986–2012.
 - **Top 15 countries by report volume** and a **United States vs other countries serious-share comparison**. The country filter does not apply to the comparison; report-year, age-group, and patient-sex filters do.
 - **Top 10 drugs by distinct reports**, across suspect, concomitant, and interacting roles. The chart counts distinct reports per drug and recalculates the ranking after filters. Its no-filter counts reconcile with `gold_top_drugs_v2`.
 - **Top 10 reactions by distinct reports**, plus a **drug-role breakdown** table (distinct reports vs mentions; suspect/concomitant/interacting).
@@ -182,6 +182,7 @@ Tests extract the transformation functions from the notebook sources via AST (so
 - [x] CI with GitHub Actions (lint, tests, bundle validation)
 - [ ] Orchestrate with Apache Airflow as an alternative to bundles
 - [ ] Add incremental ingestion with a persisted receivedate watermark
+- [ ] Normalize drug names (brand/generic) for a cleaner distinct-drug count
 - [x] Silver batch quality gates for duplicate report IDs and orphan children
 - [x] Expand ingestion beyond the 5,000-report sample (FAERS bulk, 1986–2012)
 - [x] Rank drugs at distinct-report grain with role breakdowns (all roles)
