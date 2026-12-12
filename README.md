@@ -24,7 +24,7 @@ A batch data pipeline that ingests nearly one million drug adverse-event reports
 | Serious / death-related reports | 631,991 / 95,818 |
 | Period covered | 1986 – 2012 |
 
-> Counts reflect the dashboard snapshot supplied on 2026-12-11; they can shift as openFDA republishes bulk extracts.
+> Counts reflect the latest dashboard snapshot (2026-12-11); they can shift as openFDA republishes bulk extracts.
 
 > **Disclaimer:** FAERS data is based on voluntary reporting. Report counts do not establish causation or relative drug safety.
 
@@ -72,6 +72,7 @@ flowchart LR
 | `fda_reports` | One row per report (`report_id`) |
 | `fda_report_drugs` | One row per drug occurrence per report (`report_id`, `drug_position`), with the role mapped to Suspect, Concomitant, Interacting, or Unknown |
 | `fda_report_reactions` | One row per reaction per report (`report_id`, `reaction_name`) |
+| `fda_report_conflicts` | Audit rows for conflicting same-version payloads (quarantined, never silently chosen) |
 
 **Gold** (pre-aggregated)
 
@@ -91,7 +92,7 @@ The `_v2` tables were introduced after a Silver join defect silently dropped the
 ## Engineering Highlights
 
 - **Pre-write Gold gates.** Every Gold save first validates the aggregate's declared grain — non-null key columns, unique key combinations, and populated report counts — and aborts the write on a violation. Null average patient ages remain valid unknowns. The post-write reconciliation against Silver runs afterwards as a second safety net.
-- **Gold reconciliation.** Every Gold table is reconciled against Silver totals (report counts and dimension sums) after the writes; any mismatch raises before the tables are used downstream, so a partially written Gold layer cannot be consumed silently. Null average patient ages remain valid unknowns.
+- **Gold reconciliation.** Every Gold table is reconciled against Silver totals (report counts and dimension sums) after the writes; any mismatch raises before the tables are used downstream, so a partially written Gold layer cannot be consumed silently.
 - **Idempotent by design.** Silver is a deterministic full rebuild from the complete Bronze history (overwrite writes), so every run converges to the same state and can be safely replayed after a partial failure. Bronze preserves every ingestion run.
 - **Version-aware selection.** openFDA reports carry `safetyreportversion`; Silver keeps the highest version of each report via a deterministic window (version, transmission date, received date, ingestion lineage). Conflicting same-version payloads are never silently chosen — they are quarantined in `fda_report_conflicts` for audit.
 - **Child-table rebuilds.** Drug and reaction child tables are extracted from every report's winning payload through a NULL-safe join (`<=>`) guarded by a payload-coverage assertion, then fully rewritten — so stale child rows for dropped drugs or reactions disappear on every rebuild.
@@ -107,14 +108,15 @@ The `_v2` tables were introduced after a Silver join defect silently dropped the
 
 - **Separate entity grains.** Reports, drugs, and reactions are stored separately to avoid a drug × reaction Cartesian fan-out.
 - **Version-aware updates.** The highest report version wins; only a strictly newer version updates an existing report.
-- **Replayable Silver.** Silver reads the complete append-only Bronze history and deterministically rebuilds all three tables on every run. The three overwrite writes are not one cross-table transaction; a failed run must be replayed in full, which converges to the same state.
-- **Recovery after partial writes.** The Silver task retries and replays the full Bronze history so all three tables converge after a partial failure.
+- **Replayable Silver.** Silver reads the complete append-only Bronze history and deterministically rebuilds all three tables on every run. The three overwrite writes are not one cross-table transaction; a failed run must be replayed in full, which converges to the same state. The Databricks Silver task retries up to two times at 30-second intervals, replaying the full Bronze history after a partial failure.
 - **All-role drug ranking.** Gold ranks drugs at the distinct-report grain across all roles (Suspect, Concomitant, Interacting) with per-role mention breakdowns; the dashboard's role table shows how each drug is actually implicated.
 
 ## Limitations
 
 - This is a batch portfolio project, not a production pharmacovigilance system.
 - The current published corpus combines the FAERS bulk partitions 2004Q1–2007Q3 with a 100,000-report openFDA API sample (report received dates span 1986–2012). Newer quarters are not automatically added; the scheduled job is paused by default and, if enabled, would rerun the configured batch ingestion rather than maintain an incremental watermark.
+- Report volume peaks around 2004–2007 and drops sharply afterwards, consistent with the corpus composition (bulk partitions end at 2007Q3; later years come mainly from the API sample) rather than a real-world decline in adverse events.
+- Drug names are used as reported (brand vs. generic spellings), so the distinct-drug count is not a normalized active-ingredient count.
 - Silver reprocesses the full Bronze history on every run; incremental ingestion requires a compatible child-table synchronization strategy.
 - Silver validates raw input and the complete transformed batch before any write. Persisted-table checks run after the writes as a second safety net; a post-write failure blocks Gold but does not roll back committed tables — a replayed run converges to the same state.
 - The local Spark/Delta suite validates transformation helper and aggregation semantics, but it does not prove that the complete pipeline has run successfully in every Databricks workspace configuration.
